@@ -1,0 +1,6 @@
+*.app
+*.dmg
+vendor/
+__pycache__/
+*.pyc
+.DS_Store

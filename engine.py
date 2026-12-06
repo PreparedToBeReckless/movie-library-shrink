@@ -890,6 +890,27 @@ def boost_filter(reading):
     return prefix + loudnorm
 
 
+def existing_boost(info):
+    """The stereo track this app already wrote. None when the movie still needs one."""
+    found = []
+    for stream in streams(info, "audio"):
+        tags = stream.get("tags") or {}
+        # MKV stores the label as title. MP4 stores it as name. Either key may be upper case.
+        label = " ".join(
+            str(value)
+            for key, value in tags.items()
+            if str(key).lower() in {"title", "name"} and value
+        ).lower()
+        if "audioboost" in label:
+            found.append(stream)
+    if not found:
+        return None
+    for stream in found:
+        if (stream.get("disposition") or {}).get("default") == 1:
+            return stream
+    return found[0]
+
+
 def language_of(stream):
     tags = stream.get("tags") or {}
     language = (tags.get("language") or stream.get("tags", {}).get("language") or "").lower()
@@ -1477,23 +1498,31 @@ def build_compress_command(
     video = main_video(info)
     audios = streams(info, "audio")
     subs = [stream for stream in streams(info, "subtitle") if english_sub_stream(stream)] if include_internal_subs else []
-    primary = next((stream for stream in audios if (stream.get("disposition") or {}).get("default") == 1), audios[0])
+    copy_index = reading.get("_copy_boost")
+    if copy_index is None:
+        primary = next((stream for stream in audios if (stream.get("disposition") or {}).get("default") == 1), audios[0])
+    else:
+        primary = next(stream for stream in audios if stream["index"] == copy_index)
     burned = bool(burn_path)
     if burned:
         subs, external_subs = omit_burned_subtitle(subs, external_subs, burn_target)
     ten_bit = (not simple_picture) and is_hdr(video) and video_encoder in {"hevc_videotoolbox", "libx265"}
     ten_bit_format = "yuv420p10le" if video_encoder == "libx265" else "p010le"
-    graph = (
-        f"[0:{video['index']}]{picture_filter(video, ten_bit, simple_picture, ten_bit_format, burn_path)}[picture];"
-        f"[0:{primary['index']}]{boost_filter(reading)}[boost]"
-    )
+    picture = f"[0:{video['index']}]{picture_filter(video, ten_bit, simple_picture, ten_bit_format, burn_path)}[picture]"
+    if copy_index is None:
+        graph = picture + f";[0:{primary['index']}]{boost_filter(reading)}[boost]"
+        audio_map = "[boost]"
+    else:
+        # The boosted track is already in the file. Copy it and leave the other tracks out.
+        graph = picture
+        audio_map = f"0:{copy_index}"
     cmd = [FFMPEG, "-y", "-hide_banner", "-nostats"]
-    if decode_apple:
+    if decode_apple and copy_index is None:
         cmd += ["-c:a", "aac_at"]
     cmd += ["-i", str(source)]
     for sub in external_subs:
         cmd += ["-i", str(sub)]
-    cmd += ["-filter_complex", graph, "-map", "[picture]", "-map", "[boost]"]
+    cmd += ["-filter_complex", graph, "-map", "[picture]", "-map", audio_map]
     for stream in subs:
         cmd += ["-map", f"0:{stream['index']}"]
     for index in range(len(external_subs)):
@@ -1510,7 +1539,10 @@ def build_compress_command(
         if title:
             cmd += [f"-metadata:s:s:{stream_index}", f"title={title}"]
     cmd += video_encode_args(video_encoder, video_bps, ten_bit)
-    cmd += ["-c:a", audio_encoder, "-b:a", f"{max(1, audio_bps // 1000)}k", "-ac", "2"]
+    if copy_index is None:
+        cmd += ["-c:a", audio_encoder, "-b:a", f"{max(1, audio_bps // 1000)}k", "-ac", "2"]
+    else:
+        cmd += ["-c:a", "copy"]
     cmd += subtitle_codec_args(subs, external_subs)
     cmd += ["-metadata:s:a:0", "title=AudioBoost Stereo", "-disposition:a:0", "default"]
     primary_language = language_of(primary)
@@ -1786,7 +1818,10 @@ def write_movie(source, info, reading, destination, timeout, root, batch, file_s
     decode_apple = all(stream.get("codec_name") == "aac" for stream in audios)
     video_bps = output_video_bitrate(source, info) if compress else 0
     label = "Compressing" if compress else "Writing the file"
-    start_weight = 0.12 if compress else 0.35
+    if compress and reading.get("_copy_boost") is not None:
+        start_weight = 0.0
+    else:
+        start_weight = 0.12 if compress else 0.35
     state = {
         "subs": "all" if has_external else ("internal" if has_internal else "none"),
         "chapters": chapters_ok(info),
@@ -2129,25 +2164,30 @@ def process_one(source, root, processed, dry_run, movies, batch, compress=False,
         timeout = file_timeout(source)
         if compress:
             timeout = max(timeout, int(duration * 3), 1800)
-        try:
-            reading = measure(
-                source,
-                primary["index"],
-                channels,
-                timeout,
-                duration,
-                batch,
-                file_size,
-                primary.get("codec_name") or "",
-                0.12 if compress else 0.35,
-            )
-        except RuntimeError as exc:
-            if "timed out" in str(exc).lower():
-                raise
-            show_phase("using a simpler loudness pass", batch)
-            reading = {"_plain": True, "_prefix": downmix_prefix(channels)}
+        kept = existing_boost(info) if compress else None
+        if kept is not None:
+            show_phase("Keeping the boosted track", batch)
+            reading = {"_copy_boost": kept["index"]}
         else:
-            say(f"LEVEL {float(reading['input_i']):.1f}")
+            try:
+                reading = measure(
+                    source,
+                    primary["index"],
+                    channels,
+                    timeout,
+                    duration,
+                    batch,
+                    file_size,
+                    primary.get("codec_name") or "",
+                    0.12 if compress else 0.35,
+                )
+            except RuntimeError as exc:
+                if "timed out" in str(exc).lower():
+                    raise
+                show_phase("using a simpler loudness pass", batch)
+                reading = {"_plain": True, "_prefix": downmix_prefix(channels)}
+            else:
+                say(f"LEVEL {float(reading['input_i']):.1f}")
         temporary = work_file(processed, source)
         try:
             if compress:

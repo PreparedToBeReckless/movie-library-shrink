@@ -21,6 +21,8 @@ The disk image holds two apps. Drag both to Applications.
 
 English subtitles stay selectable and off. Words are drawn on the picture only when the movie is not in English, or when a track is just the translated lines. The compress app does that drawing. The audio app marks the subtitle so the player can turn it on, and leaves the picture untouched.
 
+If a movie already has an AudioBoost track, Compress copies that track as it is and compresses only the picture. The other audio tracks are left out. The loudness pass does not run again.
+
 ## Install
 
 1. Download `Movie-library-shrink-with-2CH-audio-boost.dmg`.

@@ -23,6 +23,8 @@ English subtitles stay selectable and off. Words are drawn on the picture only w
 
 If a movie already has an AudioBoost track, Compress copies that track as it is and compresses only the picture. The other audio tracks are left out. The loudness pass does not run again.
 
+If the picture is already a 1280×720 HEVC or H.264 frame, and its rate is already at or below the rate Compress would write, that picture is copied. It is not encoded again.
+
 ## Install
 
 1. Download `Movie-library-shrink-with-2CH-audio-boost.dmg`.
@@ -35,7 +37,7 @@ If macOS says the app is from an unidentified developer, right-click the app, ch
 
 ## The two checkboxes
 
-**Process 3 at once** starts off. Leave it off while you use the computer. Turn it on when the Mac can spend its time on the folder. Several copies of the audio app were comfortable together. The picture encoder is heavier, so the compress app asks first.
+**Process 3 at once** starts off. Leave it off while you use the computer. Turn it on when the Mac can spend its time on the folder. Several copies of the audio app were comfortable together. The picture encoder is heavier, so the compress app asks first. With this on, each movie has its own progress bar and its own time left.
 
 **Delete the original files when finished** starts on. After a movie is written, the dropped file is removed. Turn it off to keep the originals.
 

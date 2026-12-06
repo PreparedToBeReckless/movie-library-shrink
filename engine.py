@@ -12,8 +12,11 @@ Only the louder stereo track and the English soft subtitles are kept.
 Words go onto the picture only when the movie is not in English, or when
 a subtitle track contains just the translated lines.
 The original files are removed after a movie is written, unless --keep is set.
-Movies run one at a time unless --jobs 3 is set. One movie still uses one
-encode, because the loudness pass has to finish before it.
+Movies run one at a time unless --jobs 3 is set. Each of those movies
+keeps its own progress. One movie still uses one encode, because the
+loudness pass has to finish before it. A picture that is already a
+1280x720 HEVC or H.264 frame at or below the rate this app would write
+is copied instead of encoded again.
 
 A file with a broken chapter mark, a subtitle the container cannot store,
 or a loudness reading that will not parse is retried without that piece.
@@ -36,6 +39,7 @@ import re
 import shutil
 import sqlite3
 import ssl
+import stat
 import subprocess
 import threading
 import time
@@ -151,9 +155,12 @@ def log(message):
 
 
 def show_phase(text, batch=None):
-    """One step. Several movies share the window, so only the summary is shown there."""
+    """One step. Several movies each keep their own line."""
     if batch is not None and batch.slots > 1:
         log(text)
+        source = getattr(_job, "source", None)
+        if source is not None:
+            batch.report(None, None, phase=text, source=source)
         return
     say(f"PHASE {text}")
 
@@ -633,58 +640,104 @@ class Batch:
             self.index = index
             self._emit()
 
+    def bind(self, source, name, file_size):
+        with self.lock:
+            key = str(source)
+            index = self._take_slot(key)
+            slot = self.live.setdefault(key, {})
+            slot["name"] = " ".join(str(name).split()) or "Movie"
+            slot["size"] = file_size
+            slot["index"] = index
+            slot.setdefault("frac", 0.0)
+            slot.setdefault("phase", "Starting")
+            if self.slots > 1:
+                self._emit()
+
     def finish(self, file_size, source=None):
         with self.lock:
             if source is not None:
-                self.live.pop(str(source), None)
+                slot = self.live.get(str(source))
+                if slot is not None:
+                    slot["done"] = True
+                    slot["frac"] = 1.0
+                    slot["phase"] = "Done"
+                    slot["bytes"] = file_size
             self.done_bytes += file_size
             self.finished += 1
             self._emit()
 
-    def report(self, current_bytes, pass_left, phase=None, source=None):
+    def report(self, current_bytes, pass_left, phase=None, source=None, file_frac=None):
         with self.lock:
             if source is not None:
-                slot = self.live.setdefault(str(source), {})
+                key = str(source)
+                slot = self.live.setdefault(key, {})
+                if slot.get("done"):
+                    return
+                if "index" not in slot:
+                    slot["index"] = self._take_slot(key)
                 if current_bytes is not None:
                     slot["bytes"] = current_bytes
+                if file_frac is not None:
+                    slot["frac"] = max(0.0, min(1.0, file_frac))
                 if pass_left is not None:
                     slot["left"] = pass_left
                 if phase:
-                    slot["phase"] = phase
-                    if "%" not in phase:
+                    slot["phase"] = " ".join(str(phase).split())
+                    if "%" not in slot["phase"]:
                         slot.pop("left", None)
             self._emit()
 
     def drop(self, source):
         with self.lock:
-            if self.live.pop(str(source), None) is not None:
-                self._emit()
+            key = str(source)
+            slot = self.live.get(key)
+            if slot is None or slot.get("done"):
+                return
+            self.live.pop(key, None)
+            if self.slots > 1 and "index" in slot:
+                emit(f"BAR {int(slot['index']) + 1} hide")
+            self._emit()
+
+    def _take_slot(self, key):
+        # Caller holds self.lock. A finished row gives its place to the next movie.
+        current = self.live.get(key)
+        if current is not None and not current.get("done") and "index" in current:
+            return current["index"]
+        busy = set()
+        for other, slot in self.live.items():
+            if other == key or slot.get("done"):
+                continue
+            if "index" in slot:
+                busy.add(slot["index"])
+        for number in range(self.slots):
+            if number in busy:
+                continue
+            for other, slot in list(self.live.items()):
+                if other != key and slot.get("done") and slot.get("index") == number:
+                    self.live.pop(other, None)
+            return number
+        return 0
+
+    def _active_bytes(self):
+        return sum(slot.get("bytes") or 0 for slot in self.live.values() if not slot.get("done"))
 
     def _emit(self):
         # Caller holds self.lock.
-        processed = self.done_bytes + sum(slot.get("bytes") or 0 for slot in self.live.values())
+        if self.slots > 1:
+            self._emit_bars()
+            return
+        processed = self.done_bytes + self._active_bytes()
         overall = 0.0 if self.total_bytes <= 0 else min(1.0, processed / self.total_bytes)
-        running = len(self.live)
+        running = [slot for slot in self.live.values() if not slot.get("done")]
         phase = None
         left = None
-        if running <= 1 and self.live:
-            slot = next(iter(self.live.values()))
-            phase = slot.get("phase")
-            left = slot.get("left")
-        elif running > 1:
-            phase = f"{running} movies at once"
+        if len(running) == 1:
+            phase = running[0].get("phase")
+            left = running[0].get("left")
         if phase:
             emit(f"PHASE {phase}")
         emit(f"FRAC {overall:.3f}")
-        if self.slots == 1:
-            prefix = f"{self.index} of {self.total}"
-        elif running > 1:
-            prefix = f"{running} at once"
-        else:
-            current = min(self.total, self.finished + (1 if running else 0))
-            prefix = f"{current} of {self.total}"
-        if running > 1:
-            left = None
+        prefix = f"{self.index} of {self.total}"
         elapsed = time.time() - self.started
         if elapsed < 12 or processed < 8_000_000:
             emit(f"OVERALL {prefix} · estimating time")
@@ -693,6 +746,21 @@ class Batch:
         remaining = max(0, self.total_bytes - processed) / rate if rate else 0
         extra = f" · this pass {human_time(left)}" if left else ""
         emit(f"OVERALL {prefix} · about {human_time(remaining)} left{extra}")
+
+    def _emit_bars(self):
+        # One line per movie. The time on that line is that movie's encode, not the whole folder.
+        rows = sorted(self.live.values(), key=lambda slot: slot.get("index", 0))
+        for slot in rows:
+            index = int(slot.get("index", 0)) + 1
+            frac = 1.0 if slot.get("done") else float(slot.get("frac") or 0)
+            name = slot.get("name") or "Movie"
+            phase = slot.get("phase") or "Starting"
+            emit(f"BAR {index} {frac:.3f} {name} · {phase}")
+        running = sum(1 for slot in self.live.values() if not slot.get("done"))
+        prefix = f"{self.finished} of {self.total} finished"
+        if running:
+            prefix += f" · {running} running"
+        emit(f"OVERALL {prefix}")
 
 
 def ffmpeg_job(cmd, timeout, duration, phase, start_weight, end_weight, batch=None, file_size=0):
@@ -705,7 +773,9 @@ def ffmpeg_job(cmd, timeout, duration, phase, start_weight, end_weight, batch=No
             say(f"PHASE {text}")
             say(f"FRAC {file_frac:.3f}")
             return
-        batch.report(file_size * file_frac, pass_left, phase=text, source=source)
+        batch.report(
+            file_size * file_frac, pass_left, phase=text, source=source, file_frac=file_frac,
+        )
 
     publish(phase, start_weight, None)
     command = [cmd[0], "-progress", "pipe:1", "-nostats", *cmd[1:]]
@@ -781,7 +851,7 @@ def ffmpeg_job(cmd, timeout, duration, phase, start_weight, end_weight, batch=No
     err = errors[0] if errors else ""
     if code == 0 and batch is not None:
         # Keep the last percent line on screen. Only the filled amount moves.
-        batch.report(file_size * end_weight, None, source=source)
+        batch.report(file_size * end_weight, None, source=source, file_frac=end_weight)
     elif code == 0:
         say(f"FRAC {end_weight:.3f}")
     return code, err
@@ -1429,6 +1499,39 @@ def output_video_bitrate(path, info):
     return target
 
 
+def picture_matches_output(info, path):
+    """True when encoding again would write the picture this file already has.
+
+    The compress path always lands on a 1280x720 frame and never raises the
+    rate. A frame that is already that size, already HEVC or H.264, and
+    already at or under that rate is copied.
+    """
+    try:
+        video = main_video(info)
+    except RuntimeError:
+        return False
+    if (video.get("codec_name") or "") not in {"hevc", "h264"}:
+        return False
+    field = (video.get("field_order") or "").lower()
+    if field not in {"", "progressive", "unknown"}:
+        return False
+    if int(video.get("width") or 0) != 1280 or int(video.get("height") or 0) != 720:
+        return False
+    sar = video.get("sample_aspect_ratio") or "1:1"
+    if sar not in {"1:1", "0:1", "N/A"}:
+        return False
+    pix = (video.get("pix_fmt") or "").lower()
+    if is_hdr(video):
+        if video.get("codec_name") != "hevc" or pix not in {"p010le", "yuv420p10le"}:
+            return False
+    elif pix not in {"yuv420p", "yuvj420p"}:
+        return False
+    rate = source_video_bitrate(path, info)
+    if not rate:
+        return False
+    return rate <= int(standard_video_bitrate() * 1.05)
+
+
 def gb_text(size):
     if size < 1_000_000_000:
         return f"{max(1, int(round(size / 1_000_000)))} MB"
@@ -1493,7 +1596,7 @@ def build_compress_command(
     source, info, reading, destination, external_subs, include_internal_subs,
     video_encoder, audio_encoder, video_bps, audio_bps, decode_apple=False,
     chapters=True, metadata=True, simple_picture=False,
-    burn_path=None, burn_target=None,
+    burn_path=None, burn_target=None, copy_picture=False,
 ):
     video = main_video(info)
     audios = streams(info, "audio")
@@ -1506,23 +1609,32 @@ def build_compress_command(
     burned = bool(burn_path)
     if burned:
         subs, external_subs = omit_burned_subtitle(subs, external_subs, burn_target)
-    ten_bit = (not simple_picture) and is_hdr(video) and video_encoder in {"hevc_videotoolbox", "libx265"}
+    ten_bit = (not copy_picture) and (not simple_picture) and is_hdr(video) and video_encoder in {"hevc_videotoolbox", "libx265"}
     ten_bit_format = "yuv420p10le" if video_encoder == "libx265" else "p010le"
-    picture = f"[0:{video['index']}]{picture_filter(video, ten_bit, simple_picture, ten_bit_format, burn_path)}[picture]"
-    if copy_index is None:
-        graph = picture + f";[0:{primary['index']}]{boost_filter(reading)}[boost]"
-        audio_map = "[boost]"
-    else:
-        # The boosted track is already in the file. Copy it and leave the other tracks out.
-        graph = picture
-        audio_map = f"0:{copy_index}"
     cmd = [FFMPEG, "-y", "-hide_banner", "-nostats"]
     if decode_apple and copy_index is None:
         cmd += ["-c:a", "aac_at"]
     cmd += ["-i", str(source)]
     for sub in external_subs:
         cmd += ["-i", str(sub)]
-    cmd += ["-filter_complex", graph, "-map", "[picture]", "-map", audio_map]
+    if copy_picture:
+        # The frame is already what this app would write. Do not encode it again.
+        if copy_index is None:
+            cmd += ["-filter_complex", f"[0:{primary['index']}]{boost_filter(reading)}[boost]"]
+            audio_map = "[boost]"
+        else:
+            audio_map = f"0:{copy_index}"
+        cmd += ["-map", f"0:{video['index']}", "-map", audio_map]
+    else:
+        picture = f"[0:{video['index']}]{picture_filter(video, ten_bit, simple_picture, ten_bit_format, burn_path)}[picture]"
+        if copy_index is None:
+            graph = picture + f";[0:{primary['index']}]{boost_filter(reading)}[boost]"
+            audio_map = "[boost]"
+        else:
+            # The boosted track is already in the file. Copy it and leave the other tracks out.
+            graph = picture
+            audio_map = f"0:{copy_index}"
+        cmd += ["-filter_complex", graph, "-map", "[picture]", "-map", audio_map]
     for stream in subs:
         cmd += ["-map", f"0:{stream['index']}"]
     for index in range(len(external_subs)):
@@ -1538,7 +1650,10 @@ def build_compress_command(
             cmd += [f"-metadata:s:s:{stream_index}", f"language={language}"]
         if title:
             cmd += [f"-metadata:s:s:{stream_index}", f"title={title}"]
-    cmd += video_encode_args(video_encoder, video_bps, ten_bit)
+    if copy_picture:
+        cmd += ["-c:v", "copy"]
+    else:
+        cmd += video_encode_args(video_encoder, video_bps, ten_bit)
     if copy_index is None:
         cmd += ["-c:a", audio_encoder, "-b:a", f"{max(1, audio_bps // 1000)}k", "-ac", "2"]
     else:
@@ -1612,6 +1727,10 @@ def one_step(state, kind, compress, encoder_count, has_external, has_internal):
     if kind in {"timeout", "space", "stop", None}:
         return None
     state = dict(state)
+    if state.get("copy_picture"):
+        # The copy did not land. Encode the picture on the next try.
+        state["copy_picture"] = False
+        return state
 
     def drop_subs():
         if state["subs"] == "all" and has_external:
@@ -1716,7 +1835,7 @@ def fallback_note(before, after):
 def state_key(state):
     return tuple(state[name] for name in (
         "subs", "chapters", "metadata", "plain", "simple_picture",
-        "main_video_only", "video_index", "audio", "burn",
+        "main_video_only", "video_index", "audio", "burn", "copy_picture",
     ))
 
 
@@ -1832,6 +1951,7 @@ def write_movie(source, info, reading, destination, timeout, root, batch, file_s
         "video_index": 0,
         "audio": "aac_at",
         "burn": False,
+        "copy_picture": False,
     }
     burn_file = None
     burn_target = translation_target(streams(info, "subtitle"), external, primary)
@@ -1847,6 +1967,9 @@ def write_movie(source, info, reading, destination, timeout, root, batch, file_s
     if burn_target and not state["burn"]:
         note = "Translated lines will turn on" if burn_target["reason"] == "forced" else "English translation will turn on"
         show_phase(note, batch)
+    if compress and not state["burn"] and picture_matches_output(info, source):
+        state["copy_picture"] = True
+        label = "Copying the picture"
     seen = set()
     last_error = "could not write the file"
     long_retries = 0
@@ -1869,6 +1992,7 @@ def write_movie(source, info, reading, destination, timeout, root, batch, file_s
                     simple_picture=state["simple_picture"],
                     burn_path=burn_file if state["burn"] else None,
                     burn_target=burn_target,
+                    copy_picture=state["copy_picture"],
                 )
             else:
                 command = build_command(
@@ -1879,8 +2003,9 @@ def write_movie(source, info, reading, destination, timeout, root, batch, file_s
                 )
             try:
                 started = time.time()
+                phase = "Copying the picture" if state.get("copy_picture") else label
                 code, err = ffmpeg_job(
-                    command, timeout, duration, label, start_weight, 1.0, batch, file_size,
+                    command, timeout, duration, phase, start_weight, 1.0, batch, file_size,
                 )
                 elapsed = time.time() - started
             except RuntimeError as exc:
@@ -1988,11 +2113,83 @@ def output_ok(source_info, output_path, compress=False):
             raise RuntimeError("video was not copied")
 
 
+def path_kind(path, tries=6):
+    """dir, other, missing, or error.
+
+    The tape drive can answer ENOENT for a moment during a big write.
+    Path.is_dir() and Path.exists() turn that error into False, so the
+    folder looks gone and the next listing fails the finished movie.
+    stat() raises, and a short wait lets the folder come back.
+    """
+    last = "missing"
+    for attempt in range(tries):
+        try:
+            mode = path.stat().st_mode
+        except FileNotFoundError:
+            last = "missing"
+        except OSError:
+            last = "error"
+        else:
+            return "dir" if stat.S_ISDIR(mode) else "other"
+        if attempt + 1 < tries:
+            time.sleep(0.25)
+    return last
+
+
+def list_names(path):
+    last = None
+    for attempt in range(6):
+        try:
+            return os.listdir(path)
+        except OSError as exc:
+            last = exc
+            if attempt < 5:
+                time.sleep(0.25)
+    if isinstance(last, FileNotFoundError):
+        return []
+    raise last
+
+
 def delete_tree(path):
-    if path.is_dir():
-        shutil.rmtree(path)
-    elif path.exists():
-        path.unlink()
+    kind = path_kind(path)
+    if kind == "missing":
+        return
+    if kind == "error":
+        raise OSError(2, "could not see the original", str(path))
+    last = None
+    for _ in range(4):
+        try:
+            if kind == "dir":
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+            return
+        except FileNotFoundError as exc:
+            last = exc
+            kind = path_kind(path, tries=3)
+            if kind == "missing":
+                return
+            if kind not in {"dir", "other"}:
+                continue
+        except OSError as exc:
+            last = exc
+            time.sleep(0.25)
+            kind = path_kind(path, tries=3)
+            if kind == "missing":
+                return
+            if kind not in {"dir", "other"}:
+                continue
+    if last is not None:
+        raise last
+
+
+def remove_original(source, root, movies):
+    # The new file is already in Processed. A drive blip while deleting the
+    # original must not turn that finished movie into a failure.
+    try:
+        cleanup(source, root, movies)
+    except Exception as exc:
+        log(f"Could not remove the original ({exc})")
 
 
 def cleanup(source, root, movies):
@@ -2005,13 +2202,20 @@ def cleanup(source, root, movies):
 def _cleanup(source, root, movies):
     parent = source.parent
     nested = [other for other in movies if other != source and (other == parent or parent in other.parents)]
-    if parent != root and parent.is_dir() and not nested:
-        delete_tree(parent)
-        return
+    if parent != root and not nested:
+        kind = path_kind(parent)
+        if kind == "missing":
+            return
+        if kind == "dir":
+            delete_tree(parent)
+            return
+        if kind == "error":
+            log("Could not remove the original folder")
+            return
     stem = source.stem.lower()
-    if source.exists():
-        source.unlink()
-    for name in list(os.listdir(parent)):
+    delete_tree(source)
+    names = list_names(parent)
+    for name in names:
         path = parent / name
         lowered = name.lower()
         if lowered.startswith("._") or lowered == ".ds_store":
@@ -2138,7 +2342,7 @@ def process_one(source, root, processed, dry_run, movies, batch, compress=False,
             say(f"SKIP done {destination.name}")
             size = source.stat().st_size if source.exists() else 0
             if not dry_run and not keep:
-                cleanup(source, root, movies)
+                remove_original(source, root, movies)
             batch.finish(size, source)
             return "skip"
         claimed = destination
@@ -2161,6 +2365,8 @@ def process_one(source, root, processed, dry_run, movies, batch, compress=False,
         primary = next((stream for stream in audios if (stream.get("disposition") or {}).get("default") == 1), audios[0])
         channels = int(primary.get("channels") or 2)
         file_size = source.stat().st_size
+        movie_label = source.parent.name if source.parent != root else source.stem
+        batch.bind(source, movie_label, file_size)
         timeout = file_timeout(source)
         if compress:
             timeout = max(timeout, int(duration * 3), 1800)
@@ -2200,7 +2406,7 @@ def process_one(source, root, processed, dry_run, movies, batch, compress=False,
             release_claim(claimed)
             claimed = None
             if not keep:
-                cleanup(source, root, movies)
+                remove_original(source, root, movies)
             batch.finish(file_size, source)
         except Exception:
             temporary.unlink(missing_ok=True)

@@ -55,6 +55,31 @@ final class DropView: NSView {
     }
 }
 
+final class JobBar {
+    let title = NSTextField(wrappingLabelWithString: "")
+    let bar = NSProgressIndicator()
+    let column: NSStackView
+
+    init() {
+        title.font = .systemFont(ofSize: 12)
+        title.alignment = .center
+        title.maximumNumberOfLines = 2
+        title.lineBreakMode = .byTruncatingMiddle
+        title.preferredMaxLayoutWidth = 460
+        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        bar.minValue = 0
+        bar.maxValue = 1
+        bar.doubleValue = 0
+        bar.isIndeterminate = false
+        column = NSStackView(views: [title, bar])
+        column.orientation = .vertical
+        column.alignment = .centerX
+        column.spacing = 4
+        column.translatesAutoresizingMaskIntoConstraints = false
+        column.isHidden = true
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let window = NSWindow(
         contentRect: NSRect(x: 0, y: 0, width: 540, height: 430),
@@ -66,6 +91,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let detailLabel = NSTextField(wrappingLabelWithString: "")
     let statusLabel = NSTextField(labelWithString: "Nothing running")
     let progress = NSProgressIndicator()
+    let jobBars = [JobBar(), JobBar(), JobBar()]
+    var windowContentHeight: CGFloat = 430
     let parallelCheck = NSButton(checkboxWithTitle: "Process 3 at once", target: nil, action: nil)
     let cleanupCheck = NSButton(checkboxWithTitle: "Delete the original files when finished", target: nil, action: nil)
     var running = false
@@ -98,7 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         parallelCheck.target = self
         parallelCheck.action = #selector(saveOptions)
         parallelCheck.font = .systemFont(ofSize: 13)
-        parallelCheck.toolTip = "Leave this off while you use the Mac. Three movies then share the machine."
+        parallelCheck.toolTip = "Leave this off while you use the Mac. Three movies then share the machine, each with its own progress."
         cleanupCheck.target = self
         cleanupCheck.action = #selector(saveOptions)
         cleanupCheck.font = .systemFont(ofSize: 13)
@@ -111,7 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         options.spacing = 6
         options.translatesAutoresizingMaskIntoConstraints = false
 
-        let stack = NSStackView(views: [titleLabel, detailLabel, options, progress, statusLabel])
+        let stack = NSStackView(views: [titleLabel, detailLabel, options, jobBars[0].column, jobBars[1].column, jobBars[2].column, progress, statusLabel])
         stack.orientation = .vertical
         stack.alignment = .centerX
         stack.spacing = 14
@@ -128,6 +155,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             options.widthAnchor.constraint(equalTo: stack.widthAnchor),
             statusLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
             progress.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            jobBars[0].column.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            jobBars[1].column.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            jobBars[2].column.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            jobBars[0].bar.widthAnchor.constraint(equalTo: jobBars[0].column.widthAnchor),
+            jobBars[1].bar.widthAnchor.constraint(equalTo: jobBars[1].column.widthAnchor),
+            jobBars[2].bar.widthAnchor.constraint(equalTo: jobBars[2].column.widthAnchor),
         ])
 
         window.title = appName
@@ -273,6 +306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !running else { return }
         running = true
         lineBuffer = ""
+        resetBars()
         progress.doubleValue = 0
         titleLabel.stringValue = url.lastPathComponent
         statusLabel.stringValue = "Scanning…"
@@ -316,6 +350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.running = false
                 self.parallelCheck.isEnabled = true
                 self.cleanupCheck.isEnabled = true
+                self.resetBars()
                 if proc.terminationStatus != 0 && !self.statusLabel.stringValue.hasPrefix("Done") {
                     if self.statusLabel.stringValue == "Scanning…" {
                         self.statusLabel.stringValue = "Stopped before it finished"
@@ -373,14 +408,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             detailLabel.stringValue = String(text.dropFirst(8))
         } else if text.hasPrefix("FRAC "), let frac = Double(text.dropFirst(5)) {
             progress.doubleValue = min(1, max(0, frac))
+        } else if text.hasPrefix("BAR ") {
+            applyBar(String(text.dropFirst(4)))
         } else if text.hasPrefix("FAIL ") || text.hasPrefix("FATAL") {
             statusLabel.stringValue = text
         } else if text.hasPrefix("DONE ") {
+            resetBars()
             progress.doubleValue = 1
             titleLabel.stringValue = "Drop a movie folder"
             detailLabel.stringValue = blurb()
             statusLabel.stringValue = doneText(text)
         }
+    }
+
+    func applyBar(_ body: String) {
+        let parts = body.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true).map(String.init)
+        guard parts.count >= 2, let index = Int(parts[0]), index >= 1, index <= jobBars.count else { return }
+        let slot = jobBars[index - 1]
+        if parts[1] == "hide" {
+            slot.column.isHidden = true
+            slot.bar.doubleValue = 0
+            slot.title.stringValue = ""
+            fitBars()
+            return
+        }
+        guard parts.count == 3, let frac = Double(parts[1]) else { return }
+        slot.column.isHidden = false
+        slot.bar.doubleValue = min(1, max(0, frac))
+        slot.title.stringValue = parts[2]
+        fitBars()
+    }
+
+    func resetBars() {
+        for slot in jobBars {
+            slot.column.isHidden = true
+            slot.bar.doubleValue = 0
+            slot.title.stringValue = ""
+        }
+        progress.isHidden = false
+        fitBars()
+    }
+
+    func fitBars() {
+        let shown = jobBars.filter { !$0.column.isHidden }.count
+        progress.isHidden = shown > 0
+        let height: CGFloat = shown > 1 ? 470 + CGFloat(shown - 1) * 46 : 430
+        guard abs(windowContentHeight - height) > 0.5 else { return }
+        windowContentHeight = height
+        window.setContentSize(NSSize(width: 540, height: height))
     }
 
     func doneText(_ line: String) -> String {

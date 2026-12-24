@@ -10,6 +10,7 @@ A smaller picture is scaled up until it touches that frame. 4:3 gets side
 bars only. Wider than 16:9 gets bars on the top and bottom only.
 The picture rate is the one that fills 2 GB in 1 hour 40 minutes, and
 it stays at or below the source rate. Longer movies come out larger.
+--1080 does the same fit on a 1920x1080 frame, at 4 GB in 1 hour 40 minutes.
 Only the louder stereo track and the English soft subtitles are kept.
 Words go onto the picture only when the movie is not in English, or when
 a subtitle track contains just the translated lines.
@@ -59,7 +60,11 @@ TARGET_I = -16.0
 TARGET_TP = -1.5
 TARGET_LRA = 11.0
 # Finder shows decimal gigabytes. 2 GB is the size of a 1 hour 40 minute movie.
+# 1080p uses twice that size. The audio stays 256 kbps, so the picture rate
+# comes out a little more than double.
 TARGET_BYTES = int(os.environ.get("AUDIOBOOST_TARGET_BYTES", "2000000000"))
+FRAME_W = 1280
+FRAME_H = 720
 AUDIO_BPS = 256_000
 STANDARD_SECONDS = 100 * 60
 # A new encode has to cut more than this or the second generation looks worse
@@ -1413,14 +1418,27 @@ def main_video(info):
 _CAREFUL_SCALE = None
 
 
+def set_picture_mode(hd):
+    """720p at 2 GB per 100 minutes, or 1080p at 4 GB. The fit rules stay the same."""
+    global FRAME_W, FRAME_H, TARGET_BYTES, _CAREFUL_SCALE
+    if hd:
+        FRAME_W, FRAME_H = 1920, 1080
+        default_bytes = "4000000000"
+    else:
+        FRAME_W, FRAME_H = 1280, 720
+        default_bytes = "2000000000"
+    TARGET_BYTES = int(os.environ.get("AUDIOBOOST_TARGET_BYTES", default_bytes))
+    _CAREFUL_SCALE = None
+
+
 def frame_fit():
-    """Width and height expressions that touch the 1280x720 frame.
+    """Width and height expressions that touch the selected frame.
 
     The picture is scaled up or down until it hits an edge. It is never
     stretched, and a small 4:3 frame is not left floating in the middle.
     """
-    width = "trunc(iw*sar*min(1280/max(iw*sar\\,1)\\,720/max(ih\\,1))/2)*2"
-    height = "trunc(ih*min(1280/max(iw*sar\\,1)\\,720/max(ih\\,1))/2)*2"
+    width = f"trunc(iw*sar*min({FRAME_W}/max(iw*sar\\,1)\\,{FRAME_H}/max(ih\\,1))/2)*2"
+    height = f"trunc(ih*min({FRAME_W}/max(iw*sar\\,1)\\,{FRAME_H}/max(ih\\,1))/2)*2"
     return width, height
 
 
@@ -1465,16 +1483,16 @@ def picture_filter(stream, ten_bit, simple=False, ten_bit_format="p010le", burn_
         width, height = frame_fit()
         parts.append(f"scale=w={width}:h={height}:flags=lanczos")
         parts.append("setsar=1")
-        parts.append("pad=1280:720:(ow-iw)/2:(oh-ih)/2:black")
+        parts.append(f"pad={FRAME_W}:{FRAME_H}:(ow-iw)/2:(oh-ih)/2:black")
         if burn_path:
             parts.append(subtitle_burn_filter(burn_path))
         parts.append("format=yuv420p")
         return ",".join(parts)
-    # Fill the 1280x720 frame on one axis, then pad the other. 4:3 stays full
+    # Fill the frame on one axis, then pad the other. 4:3 stays full
     # height with side bars. Wider than 16:9 keeps bars on the top and bottom.
     parts.append(careful_scale())
     parts.append("setsar=1")
-    parts.append("pad=1280:720:(ow-iw)/2:(oh-ih)/2:black")
+    parts.append(f"pad={FRAME_W}:{FRAME_H}:(ow-iw)/2:(oh-ih)/2:black")
     if burn_path:
         parts.append(subtitle_burn_filter(burn_path))
     if ten_bit:
@@ -1492,7 +1510,7 @@ def picture_filter(stream, ten_bit, simple=False, ten_bit_format="p010le", burn_
 
 
 def standard_video_bitrate():
-    """Picture rate that leaves a 1 hour 40 minute movie at about 2 GB, with audio."""
+    """Picture rate that leaves a 1 hour 40 minute movie at the target size, with audio."""
     audio_bytes = AUDIO_BPS / 8.0 * STANDARD_SECONDS
     video_bytes = TARGET_BYTES * 0.99 - audio_bytes
     return max(150_000, int(video_bytes * 8 / STANDARD_SECONDS))
@@ -1566,7 +1584,28 @@ def leave_picture(info, path):
     rate = source_video_bitrate(path, info)
     if not rate:
         return False
+    # A picture smaller than this frame still has to be scaled up to fill it.
+    if not fills_frame(video):
+        return False
     return rate <= int(standard_video_bitrate() * LEAVE_RATIO)
+
+
+def fills_frame(video):
+    """True when the picture is already large enough to touch the selected frame."""
+    width = int(video.get("width") or 0)
+    height = int(video.get("height") or 0)
+    if width <= 0 or height <= 0:
+        return False
+    display = float(width)
+    sar = video.get("sample_aspect_ratio") or "1:1"
+    if sar not in {"1:1", "0:1", "N/A", ""} and ":" in str(sar):
+        num, den = str(sar).split(":", 1)
+        try:
+            if float(den) != 0:
+                display = width * float(num) / float(den)
+        except ValueError:
+            pass
+    return min(FRAME_W / display, FRAME_H / height) <= 1.0
 
 
 def already_done(info, path, compress):
@@ -1600,7 +1639,7 @@ def already_finished(info, path):
 def picture_matches_output(info, path):
     """True when encoding again would write the picture this file already has.
 
-    The compress path always lands on a 1280x720 frame and never raises the
+    The compress path always lands on the selected frame and never raises the
     rate. A frame that is already that size, already HEVC or H.264, and
     already at or under that rate is copied.
     """
@@ -1613,7 +1652,7 @@ def picture_matches_output(info, path):
     field = (video.get("field_order") or "").lower()
     if field not in {"", "progressive", "unknown"}:
         return False
-    if int(video.get("width") or 0) != 1280 or int(video.get("height") or 0) != 720:
+    if int(video.get("width") or 0) != FRAME_W or int(video.get("height") or 0) != FRAME_H:
         return False
     sar = video.get("sample_aspect_ratio") or "1:1"
     if sar not in {"1:1", "0:1", "N/A"}:
@@ -2253,7 +2292,7 @@ def compressed_match(candidate, source_duration):
         return False
     width = int(video.get("width") or 0)
     height = int(video.get("height") or 0)
-    if width == 1280 and height == 720:
+    if width == FRAME_W and height == FRAME_H:
         return True
     # A picture left at its original size is finished only when a new encode
     # would not have shrunk it. A large 1080p with the same name is not done.
@@ -2287,9 +2326,9 @@ def output_ok(source_info, output_path, compress=False, source_path=None):
         height = int(video.get("height") or 0)
         if video.get("codec_name") not in {"hevc", "h264"}:
             raise RuntimeError("picture was not compressed")
-        if width == 1280 and height == 720:
+        if width == FRAME_W and height == FRAME_H:
             return
-        # A near-target picture is copied at its own size. Anything else must be 720p.
+        # A near-target picture is copied at its own size. Anything else must be the selected frame.
         source_video = main_video(source_info)
         same_size = (
             width == int(source_video.get("width") or 0)
@@ -2751,6 +2790,10 @@ def process_one(source, root, processed, dry_run, movies, batch, compress=False,
 def run_batch(root, processed, movies, dry_run, compress, keep=False, jobs=1):
     if compress:
         say("MODE compress")
+        if FRAME_H == 1080:
+            log("1080p, 4 GB per 100 min")
+        else:
+            log("720p, 2 GB per 100 min")
     say(f"COUNT {len(movies)}")
     movies, moved = prescan(root, processed, movies, compress, dry_run)
     if not movies:
@@ -2860,6 +2903,7 @@ def parse_args(argv):
     dry_run = False
     compress = False
     keep = False
+    hd = False
     jobs = 1
     args = []
     index = 0
@@ -2869,6 +2913,8 @@ def parse_args(argv):
             dry_run = True
         elif arg == "--compress":
             compress = True
+        elif arg == "--1080":
+            hd = True
         elif arg == "--keep":
             keep = True
         elif arg == "--jobs" and index + 1 < len(argv):
@@ -2880,11 +2926,12 @@ def parse_args(argv):
         else:
             args.append(arg)
         index += 1
-    return dry_run, compress, keep, jobs, args
+    return dry_run, compress, keep, jobs, hd, args
 
 
 def main():
-    dry_run, compress, keep, jobs, args = parse_args(sys.argv[1:])
+    dry_run, compress, keep, jobs, hd, args = parse_args(sys.argv[1:])
+    set_picture_mode(bool(compress and hd))
     if len(args) != 1:
         say("FAIL drop one folder")
         return 2

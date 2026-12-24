@@ -17,7 +17,7 @@ The disk image holds two apps. Drag both to Applications.
 | App | What it does |
 | --- | --- |
 | **AudioBoost** | Keeps the picture and the original audio. Adds a louder stereo track and makes that the one that plays. |
-| **AudioBoost Compress** | Fills a standard 1280×720 frame without stretching. A 4:3 picture stays full height, with bars on the sides only. A movie of 1 hour 40 minutes lands around 2 GB, and a longer movie runs larger. A short or small file is not padded up to 2 GB. The picture rate is not raised above the source. |
+| **AudioBoost Compress** | Fills a standard frame without stretching. The default is 1280×720 at about 2 GB per 1 hour 40 minutes. The 1080p choice uses 1920×1080 at about 4 GB for that same length. A 4:3 picture stays full height, with bars on the sides only. A longer movie runs larger. A short or small file is not padded up to the target size. The picture rate is not raised above the source. |
 
 English subtitles stay selectable and off. Words are drawn on the picture only when the movie is not in English, or when a track is just the translated lines. The compress app does that drawing. The audio app marks the subtitle so the player can turn it on, and leaves the picture untouched.
 
@@ -25,15 +25,15 @@ If a movie already has an AudioBoost track, Compress copies that track as it is 
 
 ## The picture
 
-Compress writes a 1280×720 frame. The picture is scaled until it touches the top and bottom, or the left and right. It is not stretched.
+Compress writes a 1280×720 frame unless **1080p · 4 GB per 100 min** is on. That choice writes a 1920×1080 frame instead. The picture is scaled until it touches the top and bottom, or the left and right. It is not stretched.
 
 A 4:3 picture fills the height. The black bars are on the sides only, which is how a 4:3 movie sits on a 16:9 screen. A film wider than 16:9 keeps bars on the top and bottom only. A small picture is scaled up to that same frame, so it does not sit as a tiny image in the middle.
 
-Capping the frame at 720p is what lets the bitrate go into the picture. A 1080p or 4K frame has many more pixels, so the same rate looks worse. The rate is the one that lands a 1 hour 40 minute movie around 2 GB, and it is never raised above the source. A short movie stays smaller than 2 GB.
+The frame size is what lets the bitrate go into the picture. A 4K frame has many more pixels, so the same rate looks worse. The default rate lands a 1 hour 40 minute movie around 2 GB. The 1080p rate lands that same length around 4 GB, which is twice the file and a little more than twice the picture rate, because the audio stays the same. The rate is never raised above the source. A short movie stays smaller than the target.
 
 A real shrink uses two passes of 10-bit HEVC. The first pass finds the dark scenes and the fine detail. The second pass spends the bits there. That is slower than the hardware encoder. Hardware HEVC is the backup when the two-pass encode cannot write the file.
 
-A picture that is already near that rate is copied, even when it is larger than 720p. Encoding it again at almost the same size looks worse and saves almost nothing. A picture that is already a 1280×720 HEVC or H.264 frame at or below the rate is copied too.
+A picture that is already near that rate is copied, even when it is larger than the chosen frame. Encoding it again at almost the same size looks worse and saves almost nothing. A picture that is already the chosen frame, HEVC or H.264, and at or below the rate is copied too. A picture smaller than the chosen frame is scaled up to fill it.
 
 The name AudioBoost only means the louder track was added. Compress still looks at the picture. If the picture is still the original, it is compressed and the louder track is kept.
 
@@ -56,6 +56,8 @@ If macOS says the app is from an unidentified developer, right-click the app, ch
 ## The checkboxes
 
 **1 at a time**, **2 at a time**, and **3 at a time** choose how many movies run together. Only one of them stays on. **1 at a time** is the starting choice. Use 1 while you need the computer. Use 2 or 3 when the Mac can spend more of itself on the folder. Two or three movies each get their own progress bar.
+
+**1080p · 4 GB per 100 min** starts off. Off is 720p at 2 GB per 100 minutes. On uses the same fit, the same two-pass encode, and the same audio, on a 1920×1080 frame at 4 GB per 100 minutes.
 
 **Delete the original files when finished** starts on. After a movie is written, the dropped file is removed. Turn it off to keep the originals of movies that were processed. Movies that were already done are still moved into Processed.
 

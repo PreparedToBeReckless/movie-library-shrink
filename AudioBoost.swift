@@ -99,6 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSButton(checkboxWithTitle: "3 at a time", target: nil, action: nil),
     ]
     let cleanupCheck = NSButton(checkboxWithTitle: "Delete the original files when finished", target: nil, action: nil)
+    let hdCheck = NSButton(checkboxWithTitle: "1080p · 4 GB per 100 min", target: nil, action: nil)
     var running = false
     var quitting = false
     var lineBuffer = ""
@@ -137,13 +138,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         cleanupCheck.action = #selector(saveOptions)
         cleanupCheck.font = .systemFont(ofSize: 13)
         cleanupCheck.toolTip = "On removes the dropped movie after its new file is written. Movies that are already done are moved either way."
+        hdCheck.target = self
+        hdCheck.action = #selector(saveOptions)
+        hdCheck.font = .systemFont(ofSize: 13)
+        hdCheck.toolTip = "Off keeps 720p at 2 GB per 100 min. On uses a 1920x1080 frame at 4 GB per 100 min."
         loadOptions()
 
         let jobs = NSStackView(views: jobChecks)
         jobs.orientation = .horizontal
         jobs.alignment = .centerY
         jobs.spacing = 16
-        let options = NSStackView(views: [jobs, cleanupCheck])
+        var optionViews: [NSView] = [jobs]
+        if compressMode {
+            optionViews.append(hdCheck)
+        }
+        optionViews.append(cleanupCheck)
+        let options = NSStackView(views: optionViews)
         options.orientation = .vertical
         options.alignment = .leading
         options.spacing = 6
@@ -174,6 +184,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             jobBars[2].bar.widthAnchor.constraint(equalTo: jobBars[2].column.widthAnchor),
         ])
 
+        if compressMode {
+            windowContentHeight = 492
+            window.setContentSize(NSSize(width: 540, height: 492))
+        }
         window.title = appName
         window.delegate = self
         window.center()
@@ -323,6 +337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusLabel.stringValue = "Scanning…"
         setChecksEnabled(false)
         cleanupCheck.isEnabled = false
+        hdCheck.isEnabled = false
 
         let process = Process()
         job = process
@@ -330,6 +345,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var arguments = [engineURL().path, url.path]
         if compressMode {
             arguments.append("--compress")
+            if hdCheck.state == .on {
+                arguments.append("--1080")
+            }
         }
         arguments.append("--jobs")
         arguments.append(String(selectedJobs()))
@@ -359,6 +377,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.running = false
                 self.setChecksEnabled(true)
                 self.cleanupCheck.isEnabled = true
+                self.hdCheck.isEnabled = true
                 self.resetBars()
                 if proc.terminationStatus != 0 && !self.statusLabel.stringValue.hasPrefix("Done") {
                     if self.statusLabel.stringValue == "Scanning…" {
@@ -373,6 +392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             running = false
             setChecksEnabled(true)
             cleanupCheck.isEnabled = true
+            hdCheck.isEnabled = true
             statusLabel.stringValue = "Could not start"
         }
     }
@@ -411,6 +431,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             cleanupCheck.state = defaults.bool(forKey: "deleteOriginals") ? .on : .off
         }
+        hdCheck.state = defaults.bool(forKey: "compress1080") ? .on : .off
     }
 
     @objc func chooseJobs(_ sender: NSButton) {
@@ -422,6 +443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func saveOptions() {
         UserDefaults.standard.set(selectedJobs(), forKey: "processJobs")
         UserDefaults.standard.set(cleanupCheck.state == .on, forKey: "deleteOriginals")
+        UserDefaults.standard.set(hdCheck.state == .on, forKey: "compress1080")
     }
 
     func consume(_ chunk: String) {
@@ -493,7 +515,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func fitBars() {
         let shown = jobBars.filter { !$0.column.isHidden }.count
         progress.isHidden = shown > 0
-        let height: CGFloat = shown > 1 ? 500 + CGFloat(shown - 1) * 46 : 460
+        let base: CGFloat = compressMode ? 492 : 460
+        let height: CGFloat = shown > 1 ? base + 40 + CGFloat(shown - 1) * 46 : base
         guard abs(windowContentHeight - height) > 0.5 else { return }
         windowContentHeight = height
         window.setContentSize(NSSize(width: 540, height: height))

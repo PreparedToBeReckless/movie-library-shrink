@@ -13,8 +13,11 @@ it stays at or below the source rate. Longer movies come out larger.
 Only the louder stereo track and the English soft subtitles are kept.
 Words go onto the picture only when the movie is not in English, or when
 a subtitle track contains just the translated lines.
-The original files are removed after a movie is written, unless --keep is set.
-Movies run one at a time unless --jobs 3 is set. Each of those movies
+The folder is scanned first. A movie that is already done is moved into
+Processed, even when --keep is set, so the dropped folder is left with
+only the movies that still need work. Those are processed after that.
+The original of a movie that was written is removed unless --keep is set.
+Movies run one, two, or three at a time with --jobs. Each of those movies
 keeps its own progress. The loudness pass finishes before the picture
 work starts. A picture already near the target size is copied, even when
 it is larger than 720p, because a new encode at almost the same rate looks
@@ -1566,6 +1569,17 @@ def leave_picture(info, path):
     return rate <= int(standard_video_bitrate() * LEAVE_RATIO)
 
 
+def already_done(info, path, compress):
+    """True when this file needs no compress and no boost.
+
+    Compress wants the finished picture, one boosted track, and English
+    subtitles. The audio app only needs the boosted track to already be there.
+    """
+    if compress:
+        return already_finished(info, path)
+    return existing_boost(info) is not None
+
+
 def already_finished(info, path):
     """True only when this file is already what compress would write.
 
@@ -2504,6 +2518,115 @@ class DiskReserve:
             self.stopped = True
 
 
+def finished_copy(processed, filename, duration, compress):
+    """The finished file already in Processed, or None."""
+    stem = Path(filename).stem
+    names = [filename]
+    try:
+        names += sorted(
+            name for name in os.listdir(processed)
+            if name.startswith(stem + " ") and name.lower().endswith(".mkv")
+        )
+    except OSError:
+        pass
+    for name in names:
+        candidate = processed / name
+        if not candidate.is_file():
+            continue
+        try:
+            info = probe(candidate)
+        except RuntimeError:
+            continue
+        existing = duration_of(info)
+        if not duration or existing <= 0:
+            continue
+        if abs(existing - duration) > max(5.0, duration * 0.02):
+            continue
+        if already_done(info, candidate, compress):
+            return candidate
+    return None
+
+
+def move_aside(source, destination):
+    """Rename onto the same drive. A copy would leave the duplicate behind."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(source, destination)
+    except OSError:
+        shutil.move(str(source), str(destination))
+    if source.exists() or not destination.exists():
+        raise RuntimeError("could not move the finished file")
+
+
+def set_aside(source, root, processed, movies, compress, dry_run):
+    """Move a movie that needs no work. Returns skip, or None to process it."""
+    if is_open(source):
+        say(f"SKIP busy {source.name}")
+        return "busy"
+    try:
+        info = probe(source)
+    except RuntimeError:
+        return None
+    if not streams(info, "video") or not streams(info, "audio"):
+        return None
+    if not already_done(info, source, compress):
+        return None
+    filename = movie_name(source, root)
+    duration = duration_of(info)
+    match = compressed_match if compress else None
+    # A short finished file can sit under the size floor used for a new write.
+    # If Processed already has this movie, do not move a second copy beside it.
+    held = finished_copy(processed, filename, duration, compress)
+    destination = held if held is not None else unique_destination(processed, filename, duration, match)
+    try:
+        if destination.exists():
+            # Processed already has this movie. Drop the extra copy.
+            say(f"SKIP done {destination.name}")
+            log(f"Already in Processed {source.name}")
+            if not dry_run:
+                try:
+                    cleanup(source, root, movies)
+                except Exception as exc:
+                    log(f"Could not remove the extra copy ({exc})")
+            return "skip"
+        say(f"MOVE {destination.name}")
+        log(f"Moving {source.name}")
+        if not dry_run:
+            move_aside(source, destination)
+            # The file is already in Processed. Clear the folder it left.
+            try:
+                cleanup(source, root, movies)
+            except Exception as exc:
+                log(f"Could not clear the old folder ({exc})")
+        return "skip"
+    finally:
+        release_claim(destination)
+
+
+def prescan(root, processed, movies, compress, dry_run):
+    """Move every movie that is already done, before any encode starts."""
+    remaining = []
+    moved = 0
+    say("PHASE Checking which movies are already done")
+    for source in movies:
+        try:
+            result = set_aside(source, root, processed, movies, compress, dry_run)
+        except Exception as exc:
+            log(f"Could not move {source.name} ({exc})")
+            remaining.append(source)
+            continue
+        if result == "skip":
+            moved += 1
+        elif result == "busy":
+            remaining.append(source)
+        else:
+            remaining.append(source)
+    log(f"Moved {moved} already done")
+    log(f"{len(remaining)} still need work")
+    say(f"PHASE {moved} moved, {len(remaining)} left to process")
+    return remaining, moved
+
+
 def process_one(source, root, processed, dry_run, movies, batch, compress=False, space=None, keep=False):
     _job.source = str(source)
     claimed = None
@@ -2518,15 +2641,17 @@ def process_one(source, root, processed, dry_run, movies, batch, compress=False,
         if not streams(info, "video") or not audios:
             report_fail(batch, source.name, "no picture or audio")
             return "fail"
-        if compress:
-            width, height = picture_size(info)
-            # The audio step does not change the picture. Look at the frame.
-            if already_finished(info, source):
-                say(f"SKIP done {width}x{height} {source.name}")
-                log(f"Picture {width}x{height} already done")
-                size = source.stat().st_size if source.exists() else 0
+        if already_done(info, source, compress):
+            # The prescan moves these first. A file that was busy then is moved now.
+            result = set_aside(source, root, processed, movies, compress, dry_run)
+            if result == "skip":
+                size = 0
                 batch.finish(size, source)
                 return "skip"
+            if result == "busy":
+                return "busy"
+        if compress:
+            width, height = picture_size(info)
             if picture_matches_output(info, source):
                 log(f"Picture {width}x{height} stays")
             elif leave_picture(info, source):
@@ -2627,8 +2752,13 @@ def run_batch(root, processed, movies, dry_run, compress, keep=False, jobs=1):
     if compress:
         say("MODE compress")
     say(f"COUNT {len(movies)}")
-    # One at a time unless the window asked for three. The picture encoder
-    # has not been tried the way the audio-only app was.
+    movies, moved = prescan(root, processed, movies, compress, dry_run)
+    if not movies:
+        if not dry_run:
+            clear_working(processed)
+        say(f"DONE boosted=0 skipped={moved} failed=0 busy=0")
+        return 0
+    # One, two, or three at a time, as the window asked.
     slots = 1 if dry_run else max(1, min(int(jobs), len(movies), 3))
     batch = Batch(movies, slots)
     space = None if dry_run else DiskReserve(processed)
@@ -2637,7 +2767,7 @@ def run_batch(root, processed, movies, dry_run, compress, keep=False, jobs=1):
     if slots > 1:
         log(f"Up to {slots} movies at once")
         say(f"PHASE Up to {slots} movies at once")
-    counts = {"ok": 0, "skip": 0, "fail": 0, "busy": 0, "dry": 0}
+    counts = {"ok": 0, "skip": moved, "fail": 0, "busy": 0, "dry": 0}
     total = len(movies)
     fatal = threading.Event()
     counts_lock = threading.Lock()

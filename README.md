@@ -37,6 +37,12 @@ A picture that is already near that rate is copied, even when it is larger than 
 
 The name AudioBoost only means the louder track was added. Compress still looks at the picture. If the picture is still the original, it is compressed and the louder track is kept.
 
+## Already done
+
+The folder is checked before any movie is encoded. A movie that does not need work is moved into Processed. It is not copied, so the drive does not fill up with a second copy. This move happens even when delete-originals is off. After that pass, the dropped folder holds only the movies that still need a boost or a compress. Those are processed next.
+
+Compress treats a movie as done when the picture is already the compress result, the only audio is the AudioBoost track, and the subtitles are English. The audio app treats a movie as done when the AudioBoost track is already there. If Processed already has that movie, the extra copy in the dropped folder is removed.
+
 ## Install
 
 1. Download `Movie-library-shrink-with-2CH-audio-boost.dmg`.
@@ -47,11 +53,11 @@ Apple Silicon only. macOS 13 or later. The encoder and Python are stored inside 
 
 If macOS says the app is from an unidentified developer, right-click the app, choose Open, then Open again.
 
-## The two checkboxes
+## The checkboxes
 
-**Process 3 at once** starts off. Leave it off while you use the computer. Turn it on when the Mac can spend its time on the folder. Several copies of the audio app were comfortable together. The picture encoder is two-pass and much heavier, so the compress app asks first. With this on, each movie has its own progress bar and its own time left.
+**1 at a time**, **2 at a time**, and **3 at a time** choose how many movies run together. Only one of them stays on. **1 at a time** is the starting choice. Use 1 while you need the computer. Use 2 or 3 when the Mac can spend more of itself on the folder. Two or three movies each get their own progress bar.
 
-**Delete the original files when finished** starts on. After a movie is written, the dropped file is removed. Turn it off to keep the originals.
+**Delete the original files when finished** starts on. After a movie is written, the dropped file is removed. Turn it off to keep the originals of movies that were processed. Movies that were already done are still moved into Processed.
 
 One bad file does not stop the rest of the folder. A file that still cannot be written is left where it was. Each run rewrites `AudioBoost.log` in the Processed folder. Grab that log when something fails.
 
@@ -59,7 +65,7 @@ One bad file does not stop the rest of the folder. A file that still cannot be w
 
 A folder of movie subfolders, such as `movies/shrek/shrek1`, is one movie per subfolder. The finished files land together in Processed, next to the folder you dropped.
 
-Movie files sitting loose in the folder you drop are each a movie. A subfolder is one movie: the largest video in it. Cleanup removes that subfolder when delete-originals is on.
+Movie files sitting loose in the folder you drop are each a movie. A subfolder is one movie: the largest video in it. A movie that is moved or deleted takes its subfolder with it when that folder has no other movie left.
 
 ## What is inside
 

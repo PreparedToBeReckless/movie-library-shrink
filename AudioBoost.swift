@@ -82,7 +82,7 @@ final class JobBar {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let window = NSWindow(
-        contentRect: NSRect(x: 0, y: 0, width: 540, height: 430),
+        contentRect: NSRect(x: 0, y: 0, width: 540, height: 460),
         styleMask: [.titled, .closable, .miniaturizable],
         backing: .buffered,
         defer: false
@@ -92,8 +92,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let statusLabel = NSTextField(labelWithString: "Nothing running")
     let progress = NSProgressIndicator()
     let jobBars = [JobBar(), JobBar(), JobBar()]
-    var windowContentHeight: CGFloat = 430
-    let parallelCheck = NSButton(checkboxWithTitle: "Process 3 at once", target: nil, action: nil)
+    var windowContentHeight: CGFloat = 460
+    let jobChecks = [
+        NSButton(checkboxWithTitle: "1 at a time", target: nil, action: nil),
+        NSButton(checkboxWithTitle: "2 at a time", target: nil, action: nil),
+        NSButton(checkboxWithTitle: "3 at a time", target: nil, action: nil),
+    ]
     let cleanupCheck = NSButton(checkboxWithTitle: "Delete the original files when finished", target: nil, action: nil)
     var running = false
     var quitting = false
@@ -122,17 +126,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         progress.doubleValue = 0
         progress.isIndeterminate = false
 
-        parallelCheck.target = self
-        parallelCheck.action = #selector(saveOptions)
-        parallelCheck.font = .systemFont(ofSize: 13)
-        parallelCheck.toolTip = "Leave this off while you use the Mac. Three movies then share the machine, each with its own progress."
+        for (index, check) in jobChecks.enumerated() {
+            check.target = self
+            check.action = #selector(chooseJobs(_:))
+            check.font = .systemFont(ofSize: 13)
+            check.tag = index + 1
+            check.toolTip = "Only one of these stays on. More at once uses more of the computer."
+        }
         cleanupCheck.target = self
         cleanupCheck.action = #selector(saveOptions)
         cleanupCheck.font = .systemFont(ofSize: 13)
-        cleanupCheck.toolTip = "On removes the dropped movie after its new file is written."
+        cleanupCheck.toolTip = "On removes the dropped movie after its new file is written. Movies that are already done are moved either way."
         loadOptions()
 
-        let options = NSStackView(views: [parallelCheck, cleanupCheck])
+        let jobs = NSStackView(views: jobChecks)
+        jobs.orientation = .horizontal
+        jobs.alignment = .centerY
+        jobs.spacing = 16
+        let options = NSStackView(views: [jobs, cleanupCheck])
         options.orientation = .vertical
         options.alignment = .leading
         options.spacing = 6
@@ -310,7 +321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         progress.doubleValue = 0
         titleLabel.stringValue = url.lastPathComponent
         statusLabel.stringValue = "Scanning…"
-        parallelCheck.isEnabled = false
+        setChecksEnabled(false)
         cleanupCheck.isEnabled = false
 
         let process = Process()
@@ -320,10 +331,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if compressMode {
             arguments.append("--compress")
         }
-        if parallelCheck.state == .on {
-            arguments.append("--jobs")
-            arguments.append("3")
-        }
+        arguments.append("--jobs")
+        arguments.append(String(selectedJobs()))
         if cleanupCheck.state != .on {
             arguments.append("--keep")
         }
@@ -348,7 +357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.running = false
-                self.parallelCheck.isEnabled = true
+                self.setChecksEnabled(true)
                 self.cleanupCheck.isEnabled = true
                 self.resetBars()
                 if proc.terminationStatus != 0 && !self.statusLabel.stringValue.hasPrefix("Done") {
@@ -362,15 +371,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             try process.run()
         } catch {
             running = false
-            parallelCheck.isEnabled = true
+            setChecksEnabled(true)
             cleanupCheck.isEnabled = true
             statusLabel.stringValue = "Could not start"
         }
     }
 
+    func setChecksEnabled(_ enabled: Bool) {
+        for check in jobChecks {
+            check.isEnabled = enabled
+        }
+    }
+
+    func selectedJobs() -> Int {
+        for check in jobChecks where check.state == .on {
+            return check.tag
+        }
+        return 1
+    }
+
+    func showJobs(_ count: Int) {
+        let chosen = min(3, max(1, count))
+        for check in jobChecks {
+            check.state = check.tag == chosen ? .on : .off
+        }
+    }
+
     func loadOptions() {
         let defaults = UserDefaults.standard
-        parallelCheck.state = defaults.bool(forKey: "processThree") ? .on : .off
+        if defaults.object(forKey: "processJobs") != nil {
+            showJobs(defaults.integer(forKey: "processJobs"))
+        } else if defaults.bool(forKey: "processThree") {
+            showJobs(3)
+        } else {
+            showJobs(1)
+        }
         if defaults.object(forKey: "deleteOriginals") == nil {
             cleanupCheck.state = .on
         } else {
@@ -378,8 +413,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    @objc func chooseJobs(_ sender: NSButton) {
+        // One choice stays on. Clicking the one that is already on leaves it on.
+        showJobs(sender.tag)
+        saveOptions()
+    }
+
     @objc func saveOptions() {
-        UserDefaults.standard.set(parallelCheck.state == .on, forKey: "processThree")
+        UserDefaults.standard.set(selectedJobs(), forKey: "processJobs")
         UserDefaults.standard.set(cleanupCheck.state == .on, forKey: "deleteOriginals")
     }
 
@@ -452,7 +493,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func fitBars() {
         let shown = jobBars.filter { !$0.column.isHidden }.count
         progress.isHidden = shown > 0
-        let height: CGFloat = shown > 1 ? 470 + CGFloat(shown - 1) * 46 : 430
+        let height: CGFloat = shown > 1 ? 500 + CGFloat(shown - 1) * 46 : 460
         guard abs(windowContentHeight - height) > 0.5 else { return }
         windowContentHeight = height
         window.setContentSize(NSSize(width: 540, height: height))

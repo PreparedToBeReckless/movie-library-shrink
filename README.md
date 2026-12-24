@@ -21,7 +21,7 @@ The disk image holds two apps. Drag both to Applications.
 
 English subtitles stay selectable and off. Words are drawn on the picture only when the movie is not in English, or when a track is just the translated lines. The compress app does that drawing. The audio app marks the subtitle so the player can turn it on, and leaves the picture untouched.
 
-If a movie already has an AudioBoost track, Compress copies that track as it is and compresses only the picture. The other audio tracks are left out. The loudness pass does not run again.
+If a movie already has an AudioBoost track, Compress copies that track as it is and compresses only the picture. The loudness pass does not run again. **Strip all audio except boosted stereo** starts on, so the other audio tracks are left out. Turn it off to keep those tracks after the boosted stereo track.
 
 ## The picture
 
@@ -41,7 +41,7 @@ The name AudioBoost only means the louder track was added. Compress still looks 
 
 The folder is checked before any movie is encoded. A movie that does not need work is moved into Processed. It is not copied, so the drive does not fill up with a second copy. This move happens even when delete-originals is off. After that pass, the dropped folder holds only the movies that still need a boost or a compress. Those are processed next.
 
-Compress treats a movie as done when the picture is already the compress result, the only audio is the AudioBoost track, and the subtitles are English. The audio app treats a movie as done when the AudioBoost track is already there. If Processed already has that movie, the extra copy in the dropped folder is removed.
+Compress treats a movie as done when the picture is already the compress result, the AudioBoost track is there, and the subtitles are English. With the strip checkbox on, that movie is done only when the AudioBoost track is the only audio. With the checkbox off, the other audio tracks can stay. The audio app treats a movie as done when the AudioBoost track is already there. If Processed already has that movie, the extra copy in the dropped folder is removed.
 
 ## Install
 
@@ -58,6 +58,8 @@ If macOS says the app is from an unidentified developer, right-click the app, ch
 **1 at a time**, **2 at a time**, and **3 at a time** choose how many movies run together. Only one of them stays on. **1 at a time** is the starting choice. Use 1 while you need the computer. Use 2 or 3 when the Mac can spend more of itself on the folder. Two or three movies each get their own progress bar.
 
 **1080p · 4 GB per 100 min** starts off. Off is 720p at 2 GB per 100 minutes. On uses the same fit, the same two-pass encode, and the same audio, on a 1920×1080 frame at 4 GB per 100 minutes.
+
+**Strip all audio except boosted stereo** starts on. On keeps only the boosted stereo track. Off keeps the other audio tracks too, after the boosted stereo track, which stays the one that plays.
 
 **Delete the original files when finished** starts on. After a movie is written, the dropped file is removed. Turn it off to keep the originals of movies that were processed. Movies that were already done are still moved into Processed.
 

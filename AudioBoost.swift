@@ -100,6 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     ]
     let cleanupCheck = NSButton(checkboxWithTitle: "Delete the original files when finished", target: nil, action: nil)
     let hdCheck = NSButton(checkboxWithTitle: "1080p · 4 GB per 100 min", target: nil, action: nil)
+    let stripCheck = NSButton(checkboxWithTitle: "Strip all audio except boosted stereo", target: nil, action: nil)
     var running = false
     var quitting = false
     var lineBuffer = ""
@@ -142,6 +143,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hdCheck.action = #selector(saveOptions)
         hdCheck.font = .systemFont(ofSize: 13)
         hdCheck.toolTip = "Off keeps 720p at 2 GB per 100 min. On uses a 1920x1080 frame at 4 GB per 100 min."
+        stripCheck.target = self
+        stripCheck.action = #selector(saveOptions)
+        stripCheck.font = .systemFont(ofSize: 13)
+        stripCheck.toolTip = "On keeps only the boosted stereo track. Off also keeps the other audio tracks."
         loadOptions()
 
         let jobs = NSStackView(views: jobChecks)
@@ -151,6 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var optionViews: [NSView] = [jobs]
         if compressMode {
             optionViews.append(hdCheck)
+            optionViews.append(stripCheck)
         }
         optionViews.append(cleanupCheck)
         let options = NSStackView(views: optionViews)
@@ -185,8 +191,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ])
 
         if compressMode {
-            windowContentHeight = 492
-            window.setContentSize(NSSize(width: 540, height: 492))
+            windowContentHeight = 520
+            window.setContentSize(NSSize(width: 540, height: 520))
         }
         window.title = appName
         window.delegate = self
@@ -338,6 +344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setChecksEnabled(false)
         cleanupCheck.isEnabled = false
         hdCheck.isEnabled = false
+        stripCheck.isEnabled = false
 
         let process = Process()
         job = process
@@ -347,6 +354,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             arguments.append("--compress")
             if hdCheck.state == .on {
                 arguments.append("--1080")
+            }
+            if stripCheck.state != .on {
+                arguments.append("--keep-audio")
             }
         }
         arguments.append("--jobs")
@@ -378,6 +388,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.setChecksEnabled(true)
                 self.cleanupCheck.isEnabled = true
                 self.hdCheck.isEnabled = true
+                self.stripCheck.isEnabled = true
                 self.resetBars()
                 if proc.terminationStatus != 0 && !self.statusLabel.stringValue.hasPrefix("Done") {
                     if self.statusLabel.stringValue == "Scanning…" {
@@ -393,6 +404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             setChecksEnabled(true)
             cleanupCheck.isEnabled = true
             hdCheck.isEnabled = true
+            stripCheck.isEnabled = true
             statusLabel.stringValue = "Could not start"
         }
     }
@@ -432,6 +444,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             cleanupCheck.state = defaults.bool(forKey: "deleteOriginals") ? .on : .off
         }
         hdCheck.state = defaults.bool(forKey: "compress1080") ? .on : .off
+        if defaults.object(forKey: "stripAudio") == nil {
+            stripCheck.state = .on
+        } else {
+            stripCheck.state = defaults.bool(forKey: "stripAudio") ? .on : .off
+        }
     }
 
     @objc func chooseJobs(_ sender: NSButton) {
@@ -444,6 +461,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         UserDefaults.standard.set(selectedJobs(), forKey: "processJobs")
         UserDefaults.standard.set(cleanupCheck.state == .on, forKey: "deleteOriginals")
         UserDefaults.standard.set(hdCheck.state == .on, forKey: "compress1080")
+        UserDefaults.standard.set(stripCheck.state == .on, forKey: "stripAudio")
     }
 
     func consume(_ chunk: String) {
@@ -515,7 +533,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func fitBars() {
         let shown = jobBars.filter { !$0.column.isHidden }.count
         progress.isHidden = shown > 0
-        let base: CGFloat = compressMode ? 492 : 460
+        let base: CGFloat = compressMode ? 520 : 460
         let height: CGFloat = shown > 1 ? base + 40 + CGFloat(shown - 1) * 46 : base
         guard abs(windowContentHeight - height) > 0.5 else { return }
         windowContentHeight = height

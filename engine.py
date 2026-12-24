@@ -11,7 +11,8 @@ bars only. Wider than 16:9 gets bars on the top and bottom only.
 The picture rate is the one that fills 2 GB in 1 hour 40 minutes, and
 it stays at or below the source rate. Longer movies come out larger.
 --1080 does the same fit on a 1920x1080 frame, at 4 GB in 1 hour 40 minutes.
-Only the louder stereo track and the English soft subtitles are kept.
+Only the louder stereo track and the English soft subtitles are kept,
+unless --keep-audio is set. Then the other audio tracks stay too.
 Words go onto the picture only when the movie is not in English, or when
 a subtitle track contains just the translated lines.
 The folder is scanned first. A movie that is already done is moved into
@@ -70,6 +71,8 @@ STANDARD_SECONDS = 100 * 60
 # A new encode has to cut more than this or the second generation looks worse
 # than the file it replaced. 1.35 is about 26% above the rate this app writes.
 LEAVE_RATIO = 1.35
+# Compress keeps only the boosted stereo track unless the window asks to keep the rest.
+STRIP_AUDIO = True
 SKIP_DIRS = {
     "processed",
     "incomplete",
@@ -1631,7 +1634,10 @@ def already_finished(info, path):
     if not picture_matches_output(info, path) and not leave_picture(info, path):
         return False
     audios = streams(info, "audio")
-    if len(audios) != 1 or existing_boost(info) is None:
+    if existing_boost(info) is None:
+        return False
+    # With the strip option on, a leftover original track means the file still needs work.
+    if STRIP_AUDIO and len(audios) != 1:
         return False
     return all(english_sub_stream(stream) for stream in streams(info, "subtitle"))
 
@@ -1809,10 +1815,16 @@ def build_compress_command(
             graph = picture + f";[0:{primary['index']}]{boost_filter(reading)}[boost]"
             audio_map = "[boost]"
         else:
-            # The boosted track is already in the file. Copy it and leave the other tracks out.
+            # The boosted track is already in the file. Copy it. Other tracks stay only when asked.
             graph = picture
             audio_map = f"0:{copy_index}"
         cmd += ["-filter_complex", graph, "-map", "[picture]", "-map", audio_map]
+    kept_audio = []
+    if not STRIP_AUDIO:
+        # The boosted track stays first. Every other audio track is copied after it.
+        kept_audio = [stream for stream in audios if copy_index is None or stream["index"] != copy_index]
+        for stream in kept_audio:
+            cmd += ["-map", f"0:{stream['index']}"]
     for stream in subs:
         cmd += ["-map", f"0:{stream['index']}"]
     for index in range(len(external_subs)):
@@ -1833,14 +1845,24 @@ def build_compress_command(
     else:
         cmd += video_encode_args(video_encoder, video_bps, ten_bit, x265_pass, stats_path)
     if copy_index is None:
-        cmd += ["-c:a", audio_encoder, "-b:a", f"{max(1, audio_bps // 1000)}k", "-ac", "2"]
+        cmd += ["-c:a:0", audio_encoder, "-b:a:0", f"{max(1, audio_bps // 1000)}k", "-ac:a:0", "2"]
     else:
-        cmd += ["-c:a", "copy"]
+        cmd += ["-c:a:0", "copy"]
+    for index in range(1, len(kept_audio) + 1):
+        cmd += [f"-c:a:{index}", "copy"]
     cmd += subtitle_codec_args(subs, external_subs)
     cmd += ["-metadata:s:a:0", "title=AudioBoost Stereo", "-disposition:a:0", "default"]
     primary_language = language_of(primary)
     if primary_language:
         cmd += ["-metadata:s:a:0", f"language={primary_language}"]
+    for index, stream in enumerate(kept_audio, start=1):
+        cmd += [f"-disposition:a:{index}", "0"]
+        title = (stream.get("tags") or {}).get("title")
+        language = language_of(stream)
+        if title:
+            cmd += [f"-metadata:s:a:{index}", f"title={title}"]
+        if language:
+            cmd += [f"-metadata:s:a:{index}", f"language={language}"]
     cmd.append(str(destination))
     return cmd
 
@@ -2285,7 +2307,11 @@ def compressed_match(candidate, source_duration):
         video = main_video(info)
     except RuntimeError:
         return False
-    if len(streams(info, "audio")) != 1:
+    audios = streams(info, "audio")
+    if STRIP_AUDIO:
+        if len(audios) != 1:
+            return False
+    elif existing_boost(info) is None:
         return False
     floor = min(20_000_000, int(TARGET_BYTES * 0.05))
     if size <= floor:
@@ -2319,8 +2345,16 @@ def output_ok(source_info, output_path, compress=False, source_path=None):
     if abs(new - old) > max(5.0, old * 0.02):
         raise RuntimeError(f"duration changed from {old:.1f}s to {new:.1f}s")
     if compress:
-        if len(out_audio) != 1:
-            raise RuntimeError("output should have only the boosted stereo track")
+        if STRIP_AUDIO:
+            if len(out_audio) != 1:
+                raise RuntimeError("output should have only the boosted stereo track")
+        else:
+            if existing_boost(info) is None:
+                raise RuntimeError("output is missing the boosted stereo track")
+            source_had_boost = existing_boost(source_info) is not None
+            expected = len(streams(source_info, "audio")) + (0 if source_had_boost else 1)
+            if len(out_audio) != expected:
+                raise RuntimeError("output is missing an audio track")
         video = main_video(info)
         width = int(video.get("width") or 0)
         height = int(video.get("height") or 0)
@@ -2794,6 +2828,10 @@ def run_batch(root, processed, movies, dry_run, compress, keep=False, jobs=1):
             log("1080p, 4 GB per 100 min")
         else:
             log("720p, 2 GB per 100 min")
+        if STRIP_AUDIO:
+            log("Keeping only the boosted stereo track")
+        else:
+            log("Keeping the other audio tracks")
     say(f"COUNT {len(movies)}")
     movies, moved = prescan(root, processed, movies, compress, dry_run)
     if not movies:
@@ -2904,6 +2942,7 @@ def parse_args(argv):
     compress = False
     keep = False
     hd = False
+    keep_audio = False
     jobs = 1
     args = []
     index = 0
@@ -2915,6 +2954,8 @@ def parse_args(argv):
             compress = True
         elif arg == "--1080":
             hd = True
+        elif arg == "--keep-audio":
+            keep_audio = True
         elif arg == "--keep":
             keep = True
         elif arg == "--jobs" and index + 1 < len(argv):
@@ -2926,12 +2967,14 @@ def parse_args(argv):
         else:
             args.append(arg)
         index += 1
-    return dry_run, compress, keep, jobs, hd, args
+    return dry_run, compress, keep, jobs, hd, keep_audio, args
 
 
 def main():
-    dry_run, compress, keep, jobs, hd, args = parse_args(sys.argv[1:])
+    dry_run, compress, keep, jobs, hd, keep_audio, args = parse_args(sys.argv[1:])
     set_picture_mode(bool(compress and hd))
+    global STRIP_AUDIO
+    STRIP_AUDIO = not (compress and keep_audio)
     if len(args) != 1:
         say("FAIL drop one folder")
         return 2

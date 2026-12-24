@@ -17,13 +17,25 @@ The disk image holds two apps. Drag both to Applications.
 | App | What it does |
 | --- | --- |
 | **AudioBoost** | Keeps the picture and the original audio. Adds a louder stereo track and makes that the one that plays. |
-| **AudioBoost Compress** | Fits the picture inside a standard 1280×720 frame without stretching it. A movie of 1 hour 40 minutes lands around 2 GB, and a longer movie runs larger. A file that is already small stays small. The picture rate is not raised above the source. |
+| **AudioBoost Compress** | Fills a standard 1280×720 frame without stretching. A 4:3 picture stays full height, with bars on the sides only. A movie of 1 hour 40 minutes lands around 2 GB, and a longer movie runs larger. A short or small file is not padded up to 2 GB. The picture rate is not raised above the source. |
 
 English subtitles stay selectable and off. Words are drawn on the picture only when the movie is not in English, or when a track is just the translated lines. The compress app does that drawing. The audio app marks the subtitle so the player can turn it on, and leaves the picture untouched.
 
 If a movie already has an AudioBoost track, Compress copies that track as it is and compresses only the picture. The other audio tracks are left out. The loudness pass does not run again.
 
-If the picture is already a 1280×720 HEVC or H.264 frame, and its rate is already at or below the rate Compress would write, that picture is copied. It is not encoded again.
+## The picture
+
+Compress writes a 1280×720 frame. The picture is scaled until it touches the top and bottom, or the left and right. It is not stretched.
+
+A 4:3 picture fills the height. The black bars are on the sides only, which is how a 4:3 movie sits on a 16:9 screen. A film wider than 16:9 keeps bars on the top and bottom only. A small picture is scaled up to that same frame, so it does not sit as a tiny image in the middle.
+
+Capping the frame at 720p is what lets the bitrate go into the picture. A 1080p or 4K frame has many more pixels, so the same rate looks worse. The rate is the one that lands a 1 hour 40 minute movie around 2 GB, and it is never raised above the source. A short movie stays smaller than 2 GB.
+
+A real shrink uses two passes of 10-bit HEVC. The first pass finds the dark scenes and the fine detail. The second pass spends the bits there. That is slower than the hardware encoder. Hardware HEVC is the backup when the two-pass encode cannot write the file.
+
+A picture that is already near that rate is copied, even when it is larger than 720p. Encoding it again at almost the same size looks worse and saves almost nothing. A picture that is already a 1280×720 HEVC or H.264 frame at or below the rate is copied too.
+
+The name AudioBoost only means the louder track was added. Compress still looks at the picture. If the picture is still the original, it is compressed and the louder track is kept.
 
 ## Install
 
@@ -37,7 +49,7 @@ If macOS says the app is from an unidentified developer, right-click the app, ch
 
 ## The two checkboxes
 
-**Process 3 at once** starts off. Leave it off while you use the computer. Turn it on when the Mac can spend its time on the folder. Several copies of the audio app were comfortable together. The picture encoder is heavier, so the compress app asks first. With this on, each movie has its own progress bar and its own time left.
+**Process 3 at once** starts off. Leave it off while you use the computer. Turn it on when the Mac can spend its time on the folder. Several copies of the audio app were comfortable together. The picture encoder is two-pass and much heavier, so the compress app asks first. With this on, each movie has its own progress bar and its own time left.
 
 **Delete the original files when finished** starts on. After a movie is written, the dropped file is removed. Turn it off to keep the originals.
 
@@ -47,10 +59,10 @@ One bad file does not stop the rest of the folder. A file that still cannot be w
 
 A folder of movie subfolders, such as `movies/shrek/shrek1`, is one movie per subfolder. The finished files land together in Processed, next to the folder you dropped.
 
-Loose movie files sitting together in one folder are treated as one movie: the largest file is the movie, and cleanup removes that folder when delete-originals is on.
+Movie files sitting loose in the folder you drop are each a movie. A subfolder is one movie: the largest video in it. Cleanup removes that subfolder when delete-originals is on.
 
 ## What is inside
 
-Hardware HEVC writes the compressed picture. If that encoder cannot write a file, the app tries software HEVC, then H.264. The louder track is 256 kbps AAC at 48 kHz.
+Two-pass 10-bit x265 writes the compressed picture. If that encoder cannot write a file, the app tries hardware HEVC, then H.264. The louder track is 256 kbps AAC at 48 kHz.
 
 FFmpeg 9.0.2 is stored inside the app. That build is GPL because it includes x264. Upstream source is at [ffmpeg.org](https://ffmpeg.org/download.html). The window and the processing script in this repository are the app itself.

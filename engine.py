@@ -5,7 +5,9 @@ The file lands in a Processed folder next to the dropped folder.
 By default the picture is copied, the original audio stays, and a louder
 stereo track is added in front and marked as the default.
 
-With --compress the picture keeps its shape and is capped at 720p.
+With --compress the picture keeps its shape and fills a 1280x720 frame.
+A smaller picture is scaled up until it touches that frame. 4:3 gets side
+bars only. Wider than 16:9 gets bars on the top and bottom only.
 The picture rate is the one that fills 2 GB in 1 hour 40 minutes, and
 it stays at or below the source rate. Longer movies come out larger.
 Only the louder stereo track and the English soft subtitles are kept.
@@ -13,17 +15,19 @@ Words go onto the picture only when the movie is not in English, or when
 a subtitle track contains just the translated lines.
 The original files are removed after a movie is written, unless --keep is set.
 Movies run one at a time unless --jobs 3 is set. Each of those movies
-keeps its own progress. One movie still uses one encode, because the
-loudness pass has to finish before it. A picture that is already a
-1280x720 HEVC or H.264 frame at or below the rate this app would write
-is copied instead of encoded again.
+keeps its own progress. The loudness pass finishes before the picture
+work starts. A picture already near the target size is copied, even when
+it is larger than 720p, because a new encode at almost the same rate looks
+worse. A picture that is already a 1280x720 HEVC or H.264 frame at or
+below the rate this app would write is copied too.
 
 A file with a broken chapter mark, a subtitle the container cannot store,
 or a loudness reading that will not parse is retried without that piece.
 The original movie is left in place when a file still cannot be written.
 Each run rewrites AudioBoost.log in the Processed folder.
 ffmpeg, its codecs, and Python are stored inside the app.
-Hardware HEVC is the normal picture encoder. x265 is the backup.
+A real shrink uses two-pass 10-bit x265 so dark areas and fine detail
+keep their share of the bits. Hardware HEVC is the backup.
 The louder track is resampled with Soxr when that resampler is present.
 The 720p fit uses zimg when that scaler is present.
 """
@@ -55,6 +59,9 @@ TARGET_LRA = 11.0
 TARGET_BYTES = int(os.environ.get("AUDIOBOOST_TARGET_BYTES", "2000000000"))
 AUDIO_BPS = 256_000
 STANDARD_SECONDS = 100 * 60
+# A new encode has to cut more than this or the second generation looks worse
+# than the file it replaced. 1.35 is about 26% above the rate this app writes.
+LEAVE_RATIO = 1.35
 SKIP_DIRS = {
     "processed",
     "incomplete",
@@ -307,8 +314,6 @@ def videos_here(folder):
     for name in names:
         if name.startswith(".") or name.startswith("._"):
             continue
-        if "audioboost" in name.lower():
-            continue
         path = folder / name
         if not path.is_file():
             continue
@@ -320,7 +325,11 @@ def videos_here(folder):
             continue
         if size >= MIN_BYTES:
             found.append(path)
-    return found
+    sources = [path for path in found if "audioboost" not in path.name.lower()]
+    # The name AudioBoost only means the loud track was added. The picture
+    # may still be the original. A later probe decides whether to compress it.
+    # When the original is still beside that file, read the original.
+    return sources or found
 
 
 def scan(root):
@@ -1401,6 +1410,17 @@ def main_video(info):
 _CAREFUL_SCALE = None
 
 
+def frame_fit():
+    """Width and height expressions that touch the 1280x720 frame.
+
+    The picture is scaled up or down until it hits an edge. It is never
+    stretched, and a small 4:3 frame is not left floating in the middle.
+    """
+    width = "trunc(iw*sar*min(1280/max(iw*sar\\,1)\\,720/max(ih\\,1))/2)*2"
+    height = "trunc(ih*min(1280/max(iw*sar\\,1)\\,720/max(ih\\,1))/2)*2"
+    return width, height
+
+
 def careful_scale():
     """Same 720p fit. zimg when the build has it, otherwise the scaler already proven."""
     global _CAREFUL_SCALE
@@ -1411,13 +1431,25 @@ def careful_scale():
             return _CAREFUL_SCALE
         proc = run([FFMPEG, "-hide_banner", "-filters"], timeout=30)
         tokens = set(((proc.stdout or "") + (proc.stderr or "")).split())
-        width = "trunc(iw*sar*min(1\\,min(1280/max(iw*sar\\,1)\\,720/ih))/2)*2"
-        height = "trunc(ih*min(1\\,min(1280/max(iw*sar\\,1)\\,720/ih))/2)*2"
+        width, height = frame_fit()
         if "zscale" in tokens:
             _CAREFUL_SCALE = f"zscale=w={width}:h={height}:filter=lanczos"
         else:
             _CAREFUL_SCALE = f"scale=w={width}:h={height}:flags=lanczos"
         return _CAREFUL_SCALE
+
+
+def sdr_color_params(stream):
+    """Color labels for a 10-bit SDR frame. Unknown sources are tagged as normal HD."""
+    primaries = (stream.get("color_primaries") or "").lower()
+    transfer = (stream.get("color_transfer") or "").lower()
+    space = (stream.get("color_space") or "").lower()
+    known_primaries = {"bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m"}
+    known_transfer = {"bt709", "smpte170m", "bt470m", "bt470bg", "gamma22", "gamma28", "iec61966-2-1"}
+    known_space = {"bt709", "smpte170m", "bt470bg", "smpte240m", "fcc"}
+    if primaries not in known_primaries or transfer not in known_transfer or space not in known_space:
+        primaries, transfer, space = "bt709", "bt709", "bt709"
+    return f"setparams=color_primaries={primaries}:color_trc={transfer}:colorspace={space}"
 
 
 def picture_filter(stream, ten_bit, simple=False, ten_bit_format="p010le", burn_path=None):
@@ -1426,25 +1458,31 @@ def picture_filter(stream, ten_bit, simple=False, ten_bit_format="p010le", burn_
     if field not in {"", "progressive", "unknown"}:
         parts.append("yadif")
     if simple:
-        # Used only after the careful fit rejects this file. The shape is still kept.
-        parts.append("scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos")
+        # Used only after the careful fit rejects this file. Same fill, plain scaler.
+        width, height = frame_fit()
+        parts.append(f"scale=w={width}:h={height}:flags=lanczos")
         parts.append("setsar=1")
         parts.append("pad=1280:720:(ow-iw)/2:(oh-ih)/2:black")
         if burn_path:
             parts.append(subtitle_burn_filter(burn_path))
         parts.append("format=yuv420p")
         return ",".join(parts)
-    # Fit inside 1280x720 without scaling a smaller picture up, then pad to
-    # that exact frame. Odd sizes such as 1920x1040 get black bars. 4:3 stays 4:3.
+    # Fill the 1280x720 frame on one axis, then pad the other. 4:3 stays full
+    # height with side bars. Wider than 16:9 keeps bars on the top and bottom.
     parts.append(careful_scale())
     parts.append("setsar=1")
     parts.append("pad=1280:720:(ow-iw)/2:(oh-ih)/2:black")
     if burn_path:
         parts.append(subtitle_burn_filter(burn_path))
     if ten_bit:
-        transfer = "arib-std-b67" if (stream.get("color_transfer") or "").lower() == "arib-std-b67" else "smpte2084"
+        # 10-bit keeps gradients in the dark. The format step drops the color
+        # labels, so put the source's own SDR labels back. Only HDR gets HDR tags.
         parts.append(f"format={ten_bit_format}")
-        parts.append(f"setparams=color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc")
+        if is_hdr(stream):
+            transfer = "arib-std-b67" if (stream.get("color_transfer") or "").lower() == "arib-std-b67" else "smpte2084"
+            parts.append(f"setparams=color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc")
+        else:
+            parts.append(sdr_color_params(stream))
     else:
         parts.append("format=yuv420p")
     return ",".join(parts)
@@ -1499,6 +1537,52 @@ def output_video_bitrate(path, info):
     return target
 
 
+def picture_size(info):
+    try:
+        video = main_video(info)
+    except RuntimeError:
+        return 0, 0
+    return int(video.get("width") or 0), int(video.get("height") or 0)
+
+
+def leave_picture(info, path):
+    """True when a new encode would not shrink the picture enough to be worth it.
+
+    A file a little over the 2 GB target is already near the rate this app
+    writes. Encoding it again at that rate adds banding and smears detail.
+    """
+    try:
+        video = main_video(info)
+    except RuntimeError:
+        return False
+    if (video.get("codec_name") or "") not in {"hevc", "h264"}:
+        return False
+    field = (video.get("field_order") or "").lower()
+    if field not in {"", "progressive", "unknown"}:
+        return False
+    rate = source_video_bitrate(path, info)
+    if not rate:
+        return False
+    return rate <= int(standard_video_bitrate() * LEAVE_RATIO)
+
+
+def already_finished(info, path):
+    """True only when this file is already what compress would write.
+
+    A file that only went through the audio step still has the original
+    picture, and usually the original audio too. The AudioBoost name does
+    not count. A large picture is not finished. A picture already near the
+    target size counts only when the audio and subtitles are already the
+    compress result.
+    """
+    if not picture_matches_output(info, path) and not leave_picture(info, path):
+        return False
+    audios = streams(info, "audio")
+    if len(audios) != 1 or existing_boost(info) is None:
+        return False
+    return all(english_sub_stream(stream) for stream in streams(info, "subtitle"))
+
+
 def picture_matches_output(info, path):
     """True when encoding again would write the picture this file already has.
 
@@ -1550,13 +1634,39 @@ def video_encoders():
             return _ENCODERS
         proc = run([FFMPEG, "-hide_banner", "-encoders"], timeout=30)
         text = (proc.stdout or "") + (proc.stderr or "")
-        order = ("hevc_videotoolbox", "libx265", "h264_videotoolbox", "libx264")
+        order = ("libx265", "hevc_videotoolbox", "h264_videotoolbox", "libx264")
         found = [name for name in order if name in text]
         _ENCODERS = found or ["libx264"]
         return _ENCODERS
 
 
-def video_encode_args(encoder, video_bps, ten_bit):
+def x265_params(pass_number=None, stats_path=None):
+    """Dark-biased rate control. Pass 1 finds the hard scenes. Pass 2 spends the bits there."""
+    parts = [
+        "log-level=error",
+        "aq-mode=3",
+        "aq-strength=1.1",
+        "psy-rd=2.0",
+        "psy-rdoq=1.0",
+        "deblock=-1,-1",
+    ]
+    if pass_number and stats_path:
+        # The stats path is one colon-separated value, so it cannot contain either.
+        parts = [f"pass={int(pass_number)}", f"stats={stats_path}", "slow-firstpass=0", *parts]
+    return ":".join(parts)
+
+
+def clear_x265_stats(path):
+    if not path:
+        return
+    for suffix in ("", ".cutree", ".temp", ".cutree.temp"):
+        try:
+            Path(f"{path}{suffix}").unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def video_encode_args(encoder, video_bps, ten_bit, x265_pass=None, stats_path=None):
     rate = f"{max(1, int(round(video_bps / 1000)))}k"
     if encoder == "hevc_videotoolbox":
         args = [
@@ -1568,14 +1678,14 @@ def video_encode_args(encoder, video_bps, ten_bit):
             "-pix_fmt", "p010le" if ten_bit else "yuv420p",
         ]
     elif encoder == "libx265":
-        # Software HEVC, used only after hardware HEVC fails. 10-bit keeps an HDR source.
+        # 10-bit for every real shrink, including SDR. That is what holds the blacks together.
         args = [
             "-c:v", "libx265",
-            "-preset", "faster",
+            "-preset", "fast",
             "-profile:v", "main10" if ten_bit else "main",
             "-pix_fmt", "yuv420p10le" if ten_bit else "yuv420p",
             "-tag:v", "hvc1",
-            "-x265-params", "log-level=error",
+            "-x265-params", x265_params(x265_pass, stats_path),
         ]
     elif encoder == "h264_videotoolbox":
         args = [
@@ -1587,7 +1697,8 @@ def video_encode_args(encoder, video_bps, ten_bit):
         ]
     else:
         args = ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"]
-    # One average rate for every movie. Busy scenes can still borrow bits from quiet ones.
+    # One average rate for every movie. Two passes decide where those bits go.
+    # The rate is never raised above the source.
     args += ["-b:v", rate]
     return args
 
@@ -1597,6 +1708,7 @@ def build_compress_command(
     video_encoder, audio_encoder, video_bps, audio_bps, decode_apple=False,
     chapters=True, metadata=True, simple_picture=False,
     burn_path=None, burn_target=None, copy_picture=False,
+    x265_pass=None, stats_path=None,
 ):
     video = main_video(info)
     audios = streams(info, "audio")
@@ -1609,9 +1721,22 @@ def build_compress_command(
     burned = bool(burn_path)
     if burned:
         subs, external_subs = omit_burned_subtitle(subs, external_subs, burn_target)
-    ten_bit = (not copy_picture) and (not simple_picture) and is_hdr(video) and video_encoder in {"hevc_videotoolbox", "libx265"}
+    # x265 stays 10-bit for SDR too. Hardware stays 8-bit unless the source is HDR.
+    if copy_picture or simple_picture:
+        ten_bit = False
+    elif video_encoder == "libx265":
+        ten_bit = True
+    else:
+        ten_bit = is_hdr(video) and video_encoder == "hevc_videotoolbox"
     ten_bit_format = "yuv420p10le" if video_encoder == "libx265" else "p010le"
     cmd = [FFMPEG, "-y", "-hide_banner", "-nostats"]
+    if x265_pass == 1:
+        # Video only. The second pass muxes the audio with the same picture filter.
+        picture = f"[0:{video['index']}]{picture_filter(video, ten_bit, simple_picture, ten_bit_format, burn_path)}[picture]"
+        cmd += ["-i", str(source), "-filter_complex", picture, "-map", "[picture]"]
+        cmd += video_encode_args(video_encoder, video_bps, ten_bit, 1, stats_path)
+        cmd += ["-an", "-f", "null", "-"]
+        return cmd
     if decode_apple and copy_index is None:
         cmd += ["-c:a", "aac_at"]
     cmd += ["-i", str(source)]
@@ -1653,7 +1778,7 @@ def build_compress_command(
     if copy_picture:
         cmd += ["-c:v", "copy"]
     else:
-        cmd += video_encode_args(video_encoder, video_bps, ten_bit)
+        cmd += video_encode_args(video_encoder, video_bps, ten_bit, x265_pass, stats_path)
     if copy_index is None:
         cmd += ["-c:a", audio_encoder, "-b:a", f"{max(1, audio_bps // 1000)}k", "-ac", "2"]
     else:
@@ -1967,12 +2092,14 @@ def write_movie(source, info, reading, destination, timeout, root, batch, file_s
     if burn_target and not state["burn"]:
         note = "Translated lines will turn on" if burn_target["reason"] == "forced" else "English translation will turn on"
         show_phase(note, batch)
-    if compress and not state["burn"] and picture_matches_output(info, source):
+    if compress and not state["burn"] and (picture_matches_output(info, source) or leave_picture(info, source)):
         state["copy_picture"] = True
         label = "Copying the picture"
     seen = set()
     last_error = "could not write the file"
     long_retries = 0
+    # /tmp keeps the stats path free of spaces and colons. x265 splits on both.
+    stats_path = Path(f"/tmp/ab-{hashlib.sha1(str(source).encode()).hexdigest()[:16]}.log")
     try:
         for _ in range(8):
             key = state_key(state)
@@ -2003,10 +2130,51 @@ def write_movie(source, info, reading, destination, timeout, root, batch, file_s
                 )
             try:
                 started = time.time()
-                phase = "Copying the picture" if state.get("copy_picture") else label
-                code, err = ffmpeg_job(
-                    command, timeout, duration, phase, start_weight, 1.0, batch, file_size,
+                encoder_name = encoders[state["video_index"]] if compress else "copy"
+                two_pass = (
+                    compress
+                    and not state["copy_picture"]
+                    and not state["simple_picture"]
+                    and encoder_name == "libx265"
                 )
+                if two_pass:
+                    clear_x265_stats(stats_path)
+                    span = 1.0 - start_weight
+                    mid = start_weight + 0.45 * span
+                    analysis = build_compress_command(
+                        source, info, active, destination, chosen_external, include_internal,
+                        encoder_name, state["audio"], video_bps, AUDIO_BPS, use_apple,
+                        chapters=state["chapters"], metadata=state["metadata"],
+                        simple_picture=state["simple_picture"],
+                        burn_path=burn_file if state["burn"] else None,
+                        burn_target=burn_target,
+                        copy_picture=False,
+                        x265_pass=1,
+                        stats_path=stats_path,
+                    )
+                    code, err = ffmpeg_job(
+                        analysis, timeout, duration, "First pass", start_weight, mid, batch, file_size,
+                    )
+                    if code == 0:
+                        command = build_compress_command(
+                            source, info, active, destination, chosen_external, include_internal,
+                            encoder_name, state["audio"], video_bps, AUDIO_BPS, use_apple,
+                            chapters=state["chapters"], metadata=state["metadata"],
+                            simple_picture=state["simple_picture"],
+                            burn_path=burn_file if state["burn"] else None,
+                            burn_target=burn_target,
+                            copy_picture=False,
+                            x265_pass=2,
+                            stats_path=stats_path,
+                        )
+                        code, err = ffmpeg_job(
+                            command, timeout, duration, "Second pass", mid, 1.0, batch, file_size,
+                        )
+                else:
+                    phase = "Copying the picture" if state.get("copy_picture") else label
+                    code, err = ffmpeg_job(
+                        command, timeout, duration, phase, start_weight, 1.0, batch, file_size,
+                    )
                 elapsed = time.time() - started
             except RuntimeError as exc:
                 if "timed out" in str(exc).lower():
@@ -2014,7 +2182,7 @@ def write_movie(source, info, reading, destination, timeout, root, batch, file_s
                 code, err, elapsed = 1, str(exc), 0.0
             if code == 0 and destination.exists() and destination.stat().st_size > 0:
                 try:
-                    output_ok(info, destination, compress)
+                    output_ok(info, destination, compress, source)
                     return destination.stat().st_size
                 except RuntimeError as exc:
                     err = str(exc)
@@ -2039,6 +2207,7 @@ def write_movie(source, info, reading, destination, timeout, root, batch, file_s
     finally:
         if burn_file:
             burn_file.unlink(missing_ok=True)
+        clear_x265_stats(stats_path)
 
 
 def encode_compressed(source, info, reading, destination, timeout, root, batch=None, file_size=0):
@@ -2063,21 +2232,30 @@ def compressed_match(candidate, source_duration):
         video = main_video(info)
     except RuntimeError:
         return False
-    width = int(video.get("width") or 0)
-    height = int(video.get("height") or 0)
-    if width != 1280 or height != 720:
-        return False
     if len(streams(info, "audio")) != 1:
         return False
     floor = min(20_000_000, int(TARGET_BYTES * 0.05))
-    return size > floor
+    if size <= floor:
+        return False
+    width = int(video.get("width") or 0)
+    height = int(video.get("height") or 0)
+    if width == 1280 and height == 720:
+        return True
+    # A picture left at its original size is finished only when a new encode
+    # would not have shrunk it. A large 1080p with the same name is not done.
+    if (video.get("codec_name") or "") not in {"hevc", "h264"}:
+        return False
+    rate = source_video_bitrate(candidate, info)
+    if not rate:
+        return False
+    return rate <= int(standard_video_bitrate() * LEAVE_RATIO)
 
 
 def encode(source, info, reading, destination, timeout, root, batch=None, file_size=0):
     write_movie(source, info, reading, destination, timeout, root, batch, file_size, False)
 
 
-def output_ok(source_info, output_path, compress=False):
+def output_ok(source_info, output_path, compress=False, source_path=None):
     info = probe(output_path)
     out_video = streams(info, "video")
     out_audio = streams(info, "audio")
@@ -2093,11 +2271,19 @@ def output_ok(source_info, output_path, compress=False):
         video = main_video(info)
         width = int(video.get("width") or 0)
         height = int(video.get("height") or 0)
-        if width != 1280 or height != 720:
-            raise RuntimeError(f"picture is {width}x{height}")
         if video.get("codec_name") not in {"hevc", "h264"}:
             raise RuntimeError("picture was not compressed")
-        return
+        if width == 1280 and height == 720:
+            return
+        # A near-target picture is copied at its own size. Anything else must be 720p.
+        source_video = main_video(source_info)
+        same_size = (
+            width == int(source_video.get("width") or 0)
+            and height == int(source_video.get("height") or 0)
+        )
+        if same_size and source_path is not None and leave_picture(source_info, source_path):
+            return
+        raise RuntimeError(f"picture is {width}x{height}")
     if len(out_audio) < len(streams(source_info, "audio")) + 1:
         raise RuntimeError("output is missing the picture or the new stereo track")
     source_videos = streams(source_info, "video")
@@ -2332,6 +2518,21 @@ def process_one(source, root, processed, dry_run, movies, batch, compress=False,
         if not streams(info, "video") or not audios:
             report_fail(batch, source.name, "no picture or audio")
             return "fail"
+        if compress:
+            width, height = picture_size(info)
+            # The audio step does not change the picture. Look at the frame.
+            if already_finished(info, source):
+                say(f"SKIP done {width}x{height} {source.name}")
+                log(f"Picture {width}x{height} already done")
+                size = source.stat().st_size if source.exists() else 0
+                batch.finish(size, source)
+                return "skip"
+            if picture_matches_output(info, source):
+                log(f"Picture {width}x{height} stays")
+            elif leave_picture(info, source):
+                log(f"Picture {width}x{height} stays (a new encode would not shrink it enough)")
+            else:
+                log(f"Picture {width}x{height} needs compress")
         filename = movie_name(source, root)
         duration = duration_of(info)
         if compress:
@@ -2369,7 +2570,8 @@ def process_one(source, root, processed, dry_run, movies, batch, compress=False,
         batch.bind(source, movie_label, file_size)
         timeout = file_timeout(source)
         if compress:
-            timeout = max(timeout, int(duration * 3), 1800)
+            # Two passes need a longer leash than one hardware encode.
+            timeout = max(timeout, int(duration * 10), 1800)
         kept = existing_boost(info) if compress else None
         if kept is not None:
             show_phase("Keeping the boosted track", batch)
@@ -2400,7 +2602,7 @@ def process_one(source, root, processed, dry_run, movies, batch, compress=False,
                 encode_compressed(source, info, reading, temporary, timeout, root, batch, file_size)
             else:
                 encode(source, info, reading, temporary, timeout, root, batch, file_size)
-            output_ok(info, temporary, compress)
+            output_ok(info, temporary, compress, source)
             os.replace(temporary, destination)
             # The finished file is the claim now. Release it before the next movie looks.
             release_claim(claimed)

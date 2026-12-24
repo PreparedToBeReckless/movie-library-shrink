@@ -230,7 +230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let sox = resampleUsesSoxr(ffmpeg) ? "\n\nStereo audio is resampled with Soxr." : ""
         let zimg = usesZscale(ffmpeg) ? "\nThe 720p picture fit uses zimg." : ""
-        return "These are stored inside the app. Hardware HEVC is used first. Another Mac does not need a separate install.\n\n" + lines.joined(separator: "\n") + sox + zimg
+        return "These are stored inside the app. A real shrink uses two-pass x265. Hardware HEVC is the backup. Another Mac does not need a separate install.\n\n" + lines.joined(separator: "\n") + sox + zimg
     }
 
     func resampleUsesSoxr(_ ffmpeg: URL) -> Bool {
@@ -482,7 +482,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func blurb() -> String {
         if compressMode {
-            return "One file per movie lands in a Processed folder next to the folder you drop. The picture keeps its shape inside a standard 1280x720 frame. A movie of 1 hour 40 minutes lands around 2 GB, and a longer movie runs larger. English subtitles stay selectable and off. Words are drawn on the picture only when the movie is not in English, or when a track is just the translated lines."
+            return "One file per movie lands in a Processed folder next to the folder you drop. The picture keeps its shape and fills a standard 1280x720 frame. A movie of 1 hour 40 minutes lands around 2 GB, and a longer movie runs larger. English subtitles stay selectable and off. Words are drawn on the picture only when the movie is not in English, or when a track is just the translated lines."
         }
         return "One file per movie lands in a Processed folder next to the folder you drop. The picture and original audio stay, and a louder stereo track is added."
     }

@@ -81,9 +81,43 @@ def collect(starts):
     return files
 
 
+def unresolved_deps(starts):
+    """Libraries the private ffmpeg still points at that are not on this Mac."""
+    missing = []
+    seen = set()
+    queue = [str(path.resolve()) for path in starts if path.is_file()]
+    while queue:
+        path = queue.pop()
+        if path in seen:
+            continue
+        if not os.path.isfile(path):
+            missing.append(path)
+            seen.add(path)
+            continue
+        seen.add(path)
+        for dep in mach_entries(path):
+            if system_dep(dep) or dep.startswith("@"):
+                continue
+            real = bundled_dep(dep, path)
+            if real:
+                queue.append(real)
+            elif dep not in seen:
+                missing.append(dep)
+                seen.add(dep)
+    return missing
+
+
 def bundle_ffmpeg():
     if not FFMPEG_SRC.is_file() or not FFPROBE_SRC.is_file():
         raise SystemExit("vendor/ffmpeg-install is missing. Build the private ffmpeg before the app.")
+    missing = unresolved_deps([FFMPEG_SRC, FFPROBE_SRC])
+    if missing:
+        # Rebundling would delete the working copy and write one that cannot start.
+        shown = "\n".join(missing[:8])
+        raise SystemExit(
+            "Leaving the bundled ffmpeg alone. The private build points at libraries that are not installed:\n"
+            + shown
+        )
     if BIN.exists():
         shutil.rmtree(BIN)
     if LIB.exists():
